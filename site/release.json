@@ -1,10 +1,10 @@
 {
   "state": "published",
-  "version": "2.2.0",
-  "filename": "Zhiji-WeChat-Assistant-2.2.0-Setup-x64.exe",
-  "downloadUrl": "https://github.com/youdrew/zhiji-wechat-assistant/releases/download/v2.2.0/Zhiji-WeChat-Assistant-2.2.0-Setup-x64.exe",
-  "notesUrl": "https://github.com/youdrew/zhiji-wechat-assistant/releases/tag/v2.2.0",
-  "sha256": "b671023c98bf41ad2df1fe3a6f9f0a6378cb6f3c91ae12e76e4c913fa32e7fa3",
-  "sizeBytes": 389160759,
+  "version": "2.4.0",
+  "filename": "Zhiji-WeChat-Assistant-2.4.0-Setup-x64.exe",
+  "downloadUrl": "https://github.com/youdrew/zhiji-wechat-assistant/releases/download/v2.4.0/Zhiji-WeChat-Assistant-2.4.0-Setup-x64.exe",
+  "notesUrl": "https://github.com/youdrew/zhiji-wechat-assistant/releases/tag/v2.4.0",
+  "sha256": "945524f1f39b94c641bc8b4eabd263e55181db75877cdbda947c8c8996f85181",
+  "sizeBytes": 389322325,
   "signed": false
 }
