@@ -1681,11 +1681,11 @@
     "字母只看分数在中线哪一侧，离中线再近也定下来。阴影跨过中线说明这一项不稳，换一批聊天可能翻到另一边。",
     "被事情推着做的行为不算性格，比如为了找对象多社交。发起次数、活跃度不参与计算。",
     "聊天看得到外在表现，看不到内心，也更容易留下热情和抱怨，所以绝对分可能偏外向、偏宜人、偏不尽责。看时期之间的变化比看绝对分可靠。"];
-  const ATTACHMENT_HELP = ["点一列看那一期，点左边的名字看每道题。下面两行颜色相同，就是类型或对象相同。点右边的分数、下面的色条或题目的“修正”可以改，AI 的判断会留着，带小圆点的是你改过的。",
-    "依恋问的是一段具体关系，所以每一期先定一个对象，再按 ECR-RS 的 9 道题调研你和 TA 的聊天，以及你对别人讲这段关系的话。",
+  const ATTACHMENT_HELP = ["点一列看那一期，点左边的名字看每项观察。下面两行颜色相同，就是类型或对象相同。点右边的分数、下面的色条或观察项的“修正”可以改，AI 的判断会留着，带小圆点的是你改过的。",
+    "每期选定一段关系，按 8 项聊天行为观察改期、话题中断、分歧处理和等待回复等情境。只在本人明确表述时记录不安。",
     "没有亲密关系的时期不打分。换了对象之后的差异是另一段关系，不等于你变了。",
-    "调研完成表示这一期的问题已处理，不保证两轴都有依据。只有一轴可计分时保留该分数，不画二维点，也不推算类型。",
-    "类型按中线 3 分成四类，只是方便阅读；两个分数本身比类型更可靠。这不是诊断。"];
+    "调研完成表示这一期的片段已处理，不保证两轴都有依据。只有一轴可计分时保留该分数，不画二维点，也不推算类型。",
+    "分数和分组仅供整理聊天线索。它们未经心理测量验证，不能用于诊断。"];
   const WORLDVIEW_HELP = ["点一列看那一期，下面的两张图和五项文字会跟着切换。点左边的名字看每道题。点右边的分数、下面的色条或题目的“修正”可以改，AI 的判断会留着，带小圆点的是你改过的。",
     "政治题目来自 8values 的经济与公民自由两轴，保留原题权重；价值观仍是 12 道自拟题。8values 是开源政治问卷，不是经过验证的心理量表。这里是依据聊天推测的答案，不是你实际填写的测试结果。",
     "政治题按 1 强烈反对、2 反对、3 中立、4 同意、5 强烈同意回答，再按权重汇总为 1 到 5 的坐标。缺少依据的题留空，不算中立；已答题数和权重都至少覆盖该轴一半才显示分数，缺题时只对已答权重归一化。",
@@ -1945,7 +1945,7 @@
     message("attachmentLine", panel.error || otherGrain(panel, attachmentList(), "依恋时间线"));
     byId("attachmentEdit").replaceChildren(...stripEditor("attachment", list));
     if (!attachmentList().length) { host.replaceChildren(); picker.replaceChildren(); byId("attachmentDetail").replaceChildren(); return; }
-    Charts.periods(host, { title: "依恋时间线", instrument: "ECR-RS", scales: [{ key: "att_anx", tone: 5 }, { key: "att_avo", tone: 6 }], periods: list, selected: period?.id || "", detail: panel.detailKey, help: ATTACHMENT_HELP,
+    Charts.periods(host, { title: "依恋时间线", instrument: "聊天行为观察", scales: [{ key: "att_anx", tone: 5 }, { key: "att_avo", tone: 6 }], periods: list, selected: period?.id || "", detail: panel.detailKey, help: ATTACHMENT_HELP,
       strips: [["类型", item => (item.letters || []).join(""), "type"], ["对象", item => (Array.isArray(item.target?.names) ? item.target.names : []), "target", item => item.target?.confirmed === true]] }, {
       onSelect: choosePeriod, onEdit: (field, id) => openEdit("attachment", field, id),
       onDetail: key => { void openAttachmentDetail(key); } });

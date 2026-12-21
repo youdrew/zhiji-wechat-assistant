@@ -1652,11 +1652,11 @@ test("依恋单轴 retains its score without a fabricated plane point across per
 });
 
 test("依恋时间线 one period with several partners stacks a chip per name, and a name keeps its tone across periods", async () => {
-  const factors = value => ({ att_anx: { score: value, low: value - .1, high: value + .1, items: 3, total: 3, chats: 1 }, att_avo: { score: 2.5, low: 2.4, high: 2.6, items: 6, total: 6, chats: 1 } });
+  const factors = value => ({ att_anx: { score: value, low: value - .1, high: value + .1, items: 4, total: 4, chats: 1 }, att_avo: { score: 2.5, low: 2.4, high: 2.6, items: 4, total: 4, chats: 1 } });
   const env = environment({ rpc: (method, params) => {
-    if (method === "self.attachment") return { answers: 54, periods: [
-      { id: "2026H1", label: "2026 上半年", passes: 3, items: 9, factors: factors(3.4), letters: ["焦虑"], target: { users: ["a", "b"], names: ["合成对象甲", "合成对象乙"], confirmed: true } },
-      { id: "2026H2", label: "2026 下半年", passes: 3, items: 9, factors: factors(4), letters: ["焦虑"], target: { users: ["b"], names: ["合成对象乙"], confirmed: false } }] };
+    if (method === "self.attachment") return { answers: 48, periods: [
+      { id: "2026H1", label: "2026 上半年", passes: 3, items: 8, factors: factors(3.4), letters: ["焦虑"], target: { users: ["a", "b"], names: ["合成对象甲", "合成对象乙"], confirmed: true } },
+      { id: "2026H2", label: "2026 下半年", passes: 3, items: 8, factors: factors(4), letters: ["焦虑"], target: { users: ["b"], names: ["合成对象乙"], confirmed: false } }] };
     if (method === "self.attachmentCandidates") return { period: params.period, chats: [{ user: "a", name: "合成对象甲", lines: 900, hits: 40 }, { user: "b", name: "合成对象乙", lines: 800, hits: 30 }], proposed: [{ user: "a", name: "合成对象甲" }, { user: "b", name: "合成对象乙" }] };
     return undefined;
   } });

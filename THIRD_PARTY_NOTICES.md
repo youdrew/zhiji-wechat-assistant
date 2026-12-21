@@ -69,7 +69,7 @@ FFmpeg CLI 的精确源码、分离签名、公钥、构建脚本、配置输出
 
 自我剖析使用的 IPIP 题项由[上游许可说明](https://ipip.ori.org/newPermission.htm)置于公有领域，可用于商业或非商业目的。本项目的译文、检索提示与基于聊天的适配不代表上游验证了这些使用方式。8values 的固定来源、MIT 许可、翻译和计分适配见下文。
 
-[ECR-RS 作者页面](https://labs.psychology.illinois.edu/~rcfraley/measures/relstructures.htm)欢迎翻译，但本次未确认将其题目随软件转载、再许可或商业分发的授权；首版暂不交付该问卷分支。不可将本项目 Apache-2.0 许可覆盖到授权未闭环的题库。
+依恋时间线使用本项目自行编写的 8 项聊天行为观察规则，按情境整理本人表达和互动方式。结果仅供回顾，未经心理测量验证。本版不提供 ECR-RS 问卷或其译文，也不授予相关题库的转载或再许可权。可参阅 [ECR-RS 作者说明](https://labs.psychology.illinois.edu/~rcfraley/measures/relstructures.htm)。
 
 ## README 演示头像
 
