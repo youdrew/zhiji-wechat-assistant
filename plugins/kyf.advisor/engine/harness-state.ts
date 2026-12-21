@@ -67,6 +67,15 @@ async function writeAtomic(file: string, text: string): Promise<void> {
 
 export const HANDLE_PATTERN = /^dsh_[a-f0-9]{32}$/u;
 
+// A Windows child process needs a short working directory, even when Node can read longer paths.
+// Only the temporary material directory gets a shorter name. Session ownership always uses the full scope.
+export function threadPath(workspace: string, scope: string, platform = process.platform): string {
+  if (!/^[0-9a-f]{64}$/u.test(scope)) throw new AdvisorRuntimeError("scope-mismatch");
+  const original = path.join(workspace, "threads", scope);
+  if (platform !== "win32" || original.length <= 238) return original;
+  return path.join(workspace, "threads", scope.slice(0, 32));
+}
+
 export class HarnessState {
   readonly base: string;
   constructor(private readonly stateRoot: string) { this.base = path.join(stateRoot, "dsh"); }
@@ -109,7 +118,7 @@ export class HarnessState {
   }
 
   async threadDirectory(scope: string): Promise<string> {
-    return checkedPath(this.stateRoot, path.join(this.workspace, "threads", scope), true);
+    return checkedPath(this.stateRoot, threadPath(this.workspace, scope), true);
   }
 
   /** Writes the managed context of one turn; returns its path and the bytes the envelope adds. */
@@ -152,7 +161,11 @@ export class HarnessState {
 
   async remove(session: SessionRecord): Promise<void> {
     await this.removeNative(session.nativeId);
-    await rm(path.join(this.workspace, "threads", session.scope), { recursive: true, force: true }).catch(() => {});
+    const current = threadPath(this.workspace, session.scope);
+    const legacy = path.join(this.workspace, "threads", session.scope);
+    for (const dir of new Set([current, legacy])) {
+      await checkedPath(this.stateRoot, dir).then(folder => rm(folder, { recursive: true, force: true })).catch(() => {});
+    }
     await unlink(this.recordPath(session.handle)).catch(error => { if (record(error).code !== "ENOENT") throw error; });
   }
 
