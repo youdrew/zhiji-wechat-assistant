@@ -92,13 +92,13 @@ def fresh_store(test):
 
 
 class Instrument(unittest.TestCase):
-    def test_every_item_scores_one_dimension_with_the_published_keys(self):
+    def test_every_item_scores_one_dimension_with_the_observation_keys(self):
         self.assertEqual(sorted(abs(item) for keys in SCALES.values() for item in keys), sorted(ITEMS))
-        self.assertEqual(SCALES["att_avo"], (-1, -2, -3, -4, 5, 6))
-        self.assertEqual(set(load_terms("ecr-rs-terms.json")), set(ITEMS))
+        self.assertEqual(SCALES["att_avo"], (-1, -2, -3, 4))
+        self.assertEqual(set(load_terms("interaction-terms.json")), set(ITEMS))
 
     def test_reverse_items_count_toward_avoidance(self):
-        rows = [{"item": item, "pass": 0, "answer": 5 if item <= 4 else 1, "users": ["lover"]} for item in range(1, 7)]
+        rows = [{"item": item, "pass": 0, "answer": 5 if item <= 3 else 1, "users": ["lover"]} for item in range(1, 5)]
         self.assertEqual(factor_score(rows, "att_avo", SCALES)["score"], 1)
 
     def test_worry_needs_the_users_own_words(self):
@@ -173,14 +173,14 @@ class Targets(unittest.TestCase):
 
 class Sampling(unittest.TestCase):
     def relationship(self):
-        rows = [line(index, "lover", f"我怕你不要我了 第 {index} 次", ms(2026, 2) + index * 86400000) for index in range(120)]
+        rows = [line(index, "lover", f"没有等到回复让我心里没底 第 {index} 次", ms(2026, 2) + index * 86400000) for index in range(120)]
         rows += [line(1000 + index, "friend", f"我和对象吵架了 第 {index} 回", ms(2026, 2) + index * 86400000, "合成朋友") for index in range(30)]
         rows += [line(2000 + index, "friend", f"今天天气不错 {index}", ms(2026, 2) + index * 86400000, "合成朋友") for index in range(30)]
         rows += [line(3000 + index, "room", f"群里说对象 {index}", ms(2026, 2) + index * 86400000, "合成群") for index in range(30)]
         return Relationship("2026H1", rows, {"lover"}, {"room"})
 
     def test_lines_come_from_the_target_and_from_what_was_told_about_it(self):
-        shown = sample(self.relationship(), 8, load_terms("ecr-rs-terms.json")[8], 1)[0]
+        shown = sample(self.relationship(), 8, load_terms("interaction-terms.json")[8], 1)[0]
         users = {row["user"] for row, _ in shown}
         self.assertEqual(users, {"lover", "friend"})
         told = [row for row, note in shown if note]
@@ -191,7 +191,7 @@ class Sampling(unittest.TestCase):
         self.assertEqual([row["text"] for row in relationship.inside.rows], ["晚安"])
 
     def test_passes_never_share_a_line(self):
-        passes = sample(self.relationship(), 8, load_terms("ecr-rs-terms.json")[8], 3)
+        passes = sample(self.relationship(), 8, load_terms("interaction-terms.json")[8], 3)
         ids = [row["id"] for shown in passes for row, _ in shown]
         self.assertEqual(len(ids), len(set(ids)))
 
@@ -215,7 +215,7 @@ class Answering(unittest.TestCase):
         return len(self.plugin.models.requests) - before
 
     def test_a_period_without_a_target_costs_nothing_and_answers_are_kept(self):
-        self.assertEqual(self.run_job(), 27)
+        self.assertEqual(self.run_job(), 24)
         for request in self.plugin.models.requests:
             self.assertEqual(request['system'], self_attachment.SYSTEM)
             self.assertTrue(request['prompt'].endswith(OUTPUT_FORMAT_NOTE.format(field='why')))
@@ -229,10 +229,10 @@ class Answering(unittest.TestCase):
         period = view["periods"][1]
         self.assertEqual(period["target"], {"users": ["lover"], "names": ["合成对象"], "confirmed": False})
         self.assertEqual(period["factors"]["att_anx"]["score"], 4)
-        self.assertEqual(period["factors"]["att_avo"]["score"], 2.67)
+        self.assertEqual(period["factors"]["att_avo"]["score"], 2.5)
         self.assertEqual(period["letters"], ["焦虑"])
         detail = attachment_detail(self.store, "2026H1", "att_anx")
-        self.assertEqual([item["item"] for item in detail["items"]], [7, 8, 9])
+        self.assertEqual([item["item"] for item in detail["items"]], [5, 6, 7, 8])
         self.assertTrue(all(item["inner"] for item in detail["items"]))
 
     def test_a_type_or_score_edit_shows_and_the_model_stays_on_record(self):
@@ -273,11 +273,11 @@ class Answering(unittest.TestCase):
         self.run_job("basic")
         save_target(self.store, self.corpus, "2026H1", ["friend"])
         self.corpus.lines += chat("friend", 150, 0, ms(2026, 3), "合成朋友")
-        self.assertEqual(self.run_job("basic"), 9)
+        self.assertEqual(self.run_job("basic"), 8)
 
     def test_only_a_shift_within_one_relationship_is_a_change(self):
         rows = lambda period, value, spread: [{"item": item, "pass": number, "answer": value + (number - 1) * spread}
-                                              for item in (7, 8, 9) for number in range(3)]
+                                              for item in (5, 6, 7, 8) for number in range(3)]
         periods = PeriodStore(self.store, "attachment")
         for period, value, users in (("2025H2", 2, ["lover"]), ("2026H1", 4, ["friend"])):
             periods.prepare(period, 100, "rules")

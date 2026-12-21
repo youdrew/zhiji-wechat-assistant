@@ -156,9 +156,9 @@
     "self.periods": () => data.personalityPeriods,
     "self.trialFriends": () => ({ friends: [{ user: "demo-lin", name: "林沐" }, { user: "demo-su", name: "苏禾" }] }),
     "self.attachment": () => ({ ...data.personalityPeriods, periods: data.personalityPeriods.periods.map((row, i) => ({
-      ...row, letters: ["安全"], target: { names: ["林沐"], confirmed: true, manual: true }, items: 9,
-      factors: {att_anx: { items: 3, total: 3, chats: 3, score: [3.7, 3.2, 3.5, 2.9, 2.6, 2.3][i] },
-        att_avo: { items: 6, total: 6, chats: 3, score: [3, 2.6, 2.8, 2.3, 2.4, 2.1][i] } }
+      ...row, letters: [["恐惧", "焦虑", "焦虑", "安全", "安全", "安全"][i]], target: { names: ["林沐"], confirmed: true, manual: true }, items: 8,
+      factors: {att_anx: { items: 4, total: 4, chats: 3, score: [3.7, 3.2, 3.5, 2.9, 2.6, 2.3][i] },
+        att_avo: { items: 4, total: 4, chats: 3, score: [3, 2.6, 2.8, 2.3, 2.4, 2.1][i] } }
     })) }),
     "self.attachmentDetail": () => ({ items: [] }),
     "self.periodDetail": periodDetail,

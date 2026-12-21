@@ -24,7 +24,7 @@ PRIVATE_SUFFIXES = frozenset({
 })
 PLUGIN_JSON_FILES = frozenset({"plugins/" + name + "/plugin.json" for name in COMMUNITY_PLUGINS} | {
     "plugins/kyf.self-analysis/backend/8values.json",
-    "plugins/kyf.self-analysis/backend/ecr-rs-terms.json",
+    "plugins/kyf.self-analysis/backend/interaction-terms.json",
     "plugins/kyf.self-analysis/backend/ipip50-terms.json",
     "plugins/kyf.self-analysis/backend/worldview-terms.json",
 })
