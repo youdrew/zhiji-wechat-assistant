@@ -1,7 +1,6 @@
 """Semantic routes use a deterministic fake encoder, never a downloaded model.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import copy
 import json
 import sqlite3
@@ -51,7 +50,7 @@ class EncoderCore(Core):
         for text in texts:
             semantic = 0 if "腹中" in text or "共进晚餐" in text else 1 if "设备" in text or "电脑" in text else 2
             if kind == "query" and text == "螺丝刀":
-                semantic = 0  # deliberately conflicting semantic result: exact keywords still matter
+                semantic = 0
             vector = [0.0] * DIMENSIONS
             vector[semantic] = 1.0
             encoded.append(self.bad_vector if self.bad_vector is not None else vector)
@@ -119,13 +118,52 @@ class HybridTests(unittest.TestCase):
         self.assertEqual(failed["mode"], "lexical")
         self.assertEqual(failed["sources"][0]["user"], "tool-friend")
 
+    def test_vector_pages_follow_the_index_without_sorting_vectors(self):
+        store, _ = self.build()
+        info = model_info(self.core.embedding_status(self.account))
+        index = VectorStore(store)
+        statements = []
+        original = store.rows
+        with patch.object(store, "rows", side_effect=lambda query, values=(): statements.append((query, values)) or original(query, values)):
+            first = index.scan_page(info, store.meta("source"), 2**53, size=2)
+        query, values = statements[-1]
+        plan = " ".join(row["detail"] for row in original("EXPLAIN QUERY PLAN " + query, values))
+        self.assertNotIn("TEMP B-TREE", plan)
+        rest = index.scan_page(info, store.meta("source"), 2**53, after=first[-1]["id"], size=10)
+        ids = [row["id"] for row in first + rest]
+        self.assertEqual(ids, sorted(ids))
+        self.assertEqual(len(ids), 3)
+
+    def test_the_indexed_count_never_opens_a_vector_and_never_waits_for_the_store_lock(self):
+        """页面每次进度事件都要数一次已建索引的样本；它不能占住写锁，也不能读向量 BLOB。"""
+        store, status = self.build()
+        self.assertEqual(status["retrieval"]["indexedSamples"], 3)
+        indexes = {row["name"] for row in store.rows("PRAGMA index_list(embeddings)")}
+        self.assertIn("embedding_identity", indexes)
+        self.assertIn("sample_identity", {row["name"] for row in store.rows("PRAGMA index_list(samples)")})
+        with store.lock, store.db:
+            store.db.execute("UPDATE embeddings SET vector=x''")
+        info = model_info(self.core.embedding_status(self.account))
+        self.assertEqual(VectorStore(store).counts(info)["indexedSamples"], 3)
+        finished = threading.Event()
+        def read():
+            store.rows_readonly("SELECT count(*) n FROM samples")
+            finished.set()
+        with store.lock:
+            threading.Thread(target=read, daemon=True).start()
+            self.assertTrue(finished.wait(3), "a status read must not wait behind the store lock")
+        with store.lock, store.db:
+            store.db.execute("INSERT INTO exclusions VALUES(?,1)",
+                             (store.rows("SELECT id FROM samples LIMIT 1")[0]["id"],))
+        self.assertEqual(VectorStore(store).counts(info)["totalSamples"], 2)
+
     def test_legacy_schema_migrates_and_backfills_without_reprocessing_history(self):
         store, _ = self.build()
         old_pages = len(self.core.pages)
         self.service.close()
-        # Recreate the previous release's schema, retaining all lexical data.
         with closing(sqlite3.connect(store.path)) as db, db:
             db.execute("DROP TABLE embeddings")
+            db.execute("DROP INDEX IF EXISTS sample_identity")
             db.execute("ALTER TABLE samples DROP COLUMN input_digest")
             db.execute("PRAGMA user_version=1")
         self.service = Service(SimpleNamespace(core=self.core, data_dir=Path(self.temp.name)))
@@ -158,7 +196,6 @@ class HybridTests(unittest.TestCase):
         build = store.meta("build")
         generation, revision = store.meta("generation"), store.meta("revision")
         self.core.encoded.clear()
-        # A projection change would invalidate samples if a history rescan ran.
         self.core.epochs = {user: epoch + 1 for user, epoch in self.core.epochs.items()}
         with patch.object(self.core, "history_conversations", side_effect=AssertionError("unexpected discovery")) as discover, \
              patch.object(self.core, "history_prepare", side_effect=AssertionError("unexpected history read")) as prepare:
@@ -169,7 +206,7 @@ class HybridTests(unittest.TestCase):
         self.assertIs(self.service.accounts[self.account][1].thread, history_thread)
         self.assertEqual(store.meta("build"), build)
         self.assertEqual(store.meta("generation"), generation)
-        self.assertEqual(store.meta("revision"), revision + 1)  # vector coverage changed
+        self.assertEqual(store.meta("revision"), revision + 1)
         for table, rows in snapshot.items():
             self.assertEqual(store.rows(f"SELECT * FROM {table}"), rows)
         self.assertEqual(sum(len(texts) for kind, texts in self.core.encoded if kind == "passage"), 1)
@@ -316,7 +353,7 @@ class HybridTests(unittest.TestCase):
     def test_backfill_waits_for_new_samples_instead_of_rescanning_while_indexing(self):
         entered, release = threading.Event(), threading.Event()
         def hold(user, after):
-            if user == "work-friend":  # the last contact: indexing stays alive with nothing new stored
+            if user == "work-friend":
                 entered.set()
                 release.wait(5)
         self.core.hook = hold
@@ -436,8 +473,6 @@ class HybridTests(unittest.TestCase):
                     sample.update(input=sample["input"] + "，原文已更正", evidence=json.loads(sample["evidence"]), terms=[])
                 with store.lock, store.db:
                     store.write_samples(changed)
-                # Changed inputs advance generation even if the caller's wakeup
-                # notification has not arrived yet.
             finally:
                 release.set()
             worker.thread.join(5)
@@ -548,7 +583,6 @@ class HybridTests(unittest.TestCase):
             finally:
                 release.set()
                 self.assertTrue(finished.wait(2))
-        # A new plugin service can reopen the durable index after that close.
         self.service = Service(SimpleNamespace(core=self.core, data_dir=Path(self.temp.name)))
         self.assertTrue(self.service.status(self.account)["retrieval"]["semanticReady"])
 

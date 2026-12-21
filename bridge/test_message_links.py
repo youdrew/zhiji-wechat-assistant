@@ -2,13 +2,17 @@
 
 Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
 """
+import hashlib
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from xml.sax.saxutils import escape
 
 from backend_contracts import QUOTED_REPLY_TYPE
 from chat_server import classify
-from message_links import MAX_URL_LENGTH, MAX_XML_LENGTH, link_metadata
+from message_links import (MAX_URL_LENGTH, MAX_XML_LENGTH, appmsg_notice, link_metadata, pat_line, record_metadata,
+                           red_packet_metadata, transfer_metadata)
 from wechat_source import WeChatSource
 
 
@@ -138,6 +142,177 @@ class SourceSharedLinkProjectionTests(unittest.TestCase):
         message = self.render(xml, kind=QUOTED_REPLY_TYPE)
         self.assertEqual((message["kind"], message["text"]), ("text", "收到"))
         self.assertNotIn("link", message)
+
+
+def pat(title='"合成好友" 拍了拍我;return [Fireworks];'):
+    return (f"<msg><appmsg><title>{escape(title)}</title><type>62</type>"
+            "<patinfo><fromusername>synthetic-friend</fromusername></patinfo></appmsg></msg>")
+
+
+class PatNoticeTests(unittest.TestCase):
+    def test_pat_is_named_from_packed_or_xml_subtype(self):
+        self.assertEqual(appmsg_notice((62 << 32) | 49, ""), "pat")
+        self.assertEqual(appmsg_notice(49, pat()), "pat")
+        for kind, xml in ((49, card()), ((5 << 32) | 49, pat()), (1, pat()), (49, "<msg><appmsg>"),
+                          (49, '<!DOCTYPE msg [<!ENTITY t "x">]>' + pat()), ("49", pat())):
+            with self.subTest(kind=kind, xml=str(xml)[:40]):
+                self.assertIsNone(appmsg_notice(kind, xml))
+
+    def test_source_marks_pat_rows_and_keeps_their_text_and_kind(self):
+        source = SourceSharedLinkProjectionTests()
+        source.setUp()
+        message = source.render(pat(), kind=(62 << 32) | 49)
+        self.assertEqual(message["notice"], "pat")
+        self.assertEqual((message["kind"], message["text"]), ("other", '"合成好友" 拍了拍我;return [Fireworks];'))
+        self.assertNotIn("link", message)
+        self.assertNotIn("notice", source.render(card()))
+
+
+def record_item(datatype, sender, desc="", title="", created=1796180000, extra=""):
+    parts = [f'<dataitem datatype="{datatype}" dataid="synthetic">', f"<sourcename>{escape(sender)}</sourcename>",
+             "<sourceheadurl>https://example.invalid/head.png</sourceheadurl>",
+             "<sourcetime>2026-12-02 11:59</sourcetime>"]
+    if desc:
+        parts.append(f"<datadesc>{escape(desc)}</datadesc>")
+    if title:
+        parts.append(f"<datatitle>{escape(title)}</datatitle>")
+    if created is not None:
+        parts.append(f"<srcMsgCreateTime>{created}</srcMsgCreateTime>")
+    return "".join(parts) + extra + "</dataitem>"
+
+
+def record_info(title, items):
+    return (f"<recordinfo><title>{escape(title)}</title><desc>synthetic</desc>"
+            f'<datalist count="{len(items)}">{"".join(items)}</datalist></recordinfo>')
+
+
+def forwarded(title="合成群 甲和乙的聊天记录", items=None, cdata=True):
+    info = record_info(title, items if items is not None else [
+        record_item(1, "甲", "第一句\n换行"), record_item(1, "乙", '[语音] 3"')])
+    inner = f"<![CDATA[{info}]]>" if cdata else escape(info)
+    return (f'<?xml version="1.0"?>\n<msg><appmsg appid="" sdkver="0"><title>{escape(title)}</title>'
+            f"<des>甲: 第一句</des><type>19</type><url /><appattach><totallen>0</totallen></appattach>"
+            f"<recorditem>{inner}</recorditem></appmsg></msg>")
+
+
+class ForwardedRecordTests(unittest.TestCase):
+    """Added 2026-12-02: forwarded chat records (合并转发), shaped like WeChat 4.1's own XML."""
+
+    def test_record_entries_keep_sender_time_and_text_without_avatars(self):
+        for cdata in (True, False):
+            with self.subTest(cdata=cdata):
+                record = record_metadata((19 << 32) | 49, forwarded(cdata=cdata))
+                self.assertEqual(record, {"title": "合成群 甲和乙的聊天记录", "items": [
+                    {"kind": "text", "sender": "甲", "text": "第一句\n换行", "time": 1796180000000, "timeText": "2026-12-02 11:59"},
+                    {"kind": "text", "sender": "乙", "text": '[语音] 3"', "time": 1796180000000, "timeText": "2026-12-02 11:59"}]})
+                self.assertNotIn("example.invalid", repr(record))
+        self.assertIsNotNone(record_metadata(49, forwarded()), "the XML subtype alone is enough")
+
+    def test_non_text_entries_use_wechat_labels_and_nested_records_open(self):
+        inner = record_info("内层记录", [record_item(1, "丙", "内层内容")])
+        record = record_metadata((19 << 32) | 49, forwarded(items=[
+            record_item(2, "甲"), record_item(8, "乙", title="方案.pdf"), record_item(5, "甲", "说明", "合成文章"),
+            record_item(17, "乙", "内层", extra=f"<recordxml>{inner}</recordxml>"),
+            record_item(99, "甲", "未知类型的说明", created=None)]))
+        texts = [item["text"] for item in record["items"]]
+        self.assertEqual(texts, ["[图片]", "[文件] 方案.pdf", "[链接] 合成文章", "[聊天记录] 内层记录", "未知类型的说明"])
+        self.assertEqual(record["items"][3]["record"], {"title": "内层记录", "items": [
+            {"kind": "text", "sender": "丙", "text": "内层内容", "time": 1796180000000, "timeText": "2026-12-02 11:59"}]})
+        self.assertNotIn("time", record["items"][4])
+
+    def test_other_cards_malformed_and_entity_xml_are_not_records(self):
+        for kind, xml in ((49, card()), ((5 << 32) | 49, forwarded()), (1, forwarded()), ("49", forwarded()),
+                          (49, "<msg><appmsg>"), (49, '<!DOCTYPE msg [<!ENTITY t "x">]>' + forwarded())):
+            with self.subTest(kind=kind, xml=str(xml)[:40]):
+                self.assertIsNone(record_metadata(kind, xml))
+        broken = forwarded().replace("<datalist", "<datalist><broken")
+        self.assertEqual(record_metadata((19 << 32) | 49, broken), {"title": "合成群 甲和乙的聊天记录", "items": []})
+
+    def test_entries_are_bounded(self):
+        many = [record_item(1, "甲", "x" * 9000)] + [record_item(1, "乙", "短句")] * 700
+        record = record_metadata((19 << 32) | 49, forwarded(items=many))
+        self.assertEqual(len(record["items"]), 500)
+        self.assertEqual(len(record["items"][0]["text"]), 4000)
+        self.assertIsNone(record_metadata((19 << 32) | 49, forwarded(items=[record_item(1, "甲", "x" * 9000)] * 300)),
+                          "an oversized row is left as a plain title")
+
+    def test_source_keeps_the_record_and_its_title_as_text(self):
+        source = SourceSharedLinkProjectionTests()
+        source.setUp()
+        message = source.render(forwarded(), kind=(19 << 32) | 49)
+        self.assertEqual((message["kind"], message["text"]), ("other", "合成群 甲和乙的聊天记录"))
+        self.assertEqual(len(message["record"]["items"]), 2)
+        self.assertNotIn("link", message)
+        self.assertNotIn("media", message)
+        self.assertNotIn("record", source.render(card()))
+
+
+def red_packet(title="恭喜发财，大吉大利", greeting="合成祝福", subtype=2001):
+    return (f"<msg><appmsg><title><![CDATA[{title}]]></title><type>{subtype}</type><wcpayinfo>"
+            f"<sendertitle><![CDATA[{greeting}]]></sendertitle><receivertitle>已领取</receivertitle>"
+            "<feedesc>88.00</feedesc></wcpayinfo></appmsg></msg>")
+
+
+class RedPacketMetadataTests(unittest.TestCase):
+    def test_packed_and_xml_subtypes_keep_only_title_and_sender_greeting(self):
+        expected = {"title": "恭喜发财，大吉大利", "greeting": "合成祝福"}
+        for local_type in (49, 8594229559345):
+            with self.subTest(local_type=local_type):
+                value = red_packet_metadata(local_type, red_packet())
+                self.assertEqual(value, expected)
+                self.assertNotIn("88.00", repr(value))
+                self.assertNotIn("已领取", repr(value))
+
+    def test_fields_are_bounded_and_other_or_unsafe_cards_are_rejected(self):
+        value = red_packet_metadata(49, red_packet(title="题" * 900, greeting="祝" * 600))
+        self.assertEqual((len(value["title"]), len(value["greeting"])), (512, 256))
+        for local_type, xml in ((49, card()), (8594229559345, card(2000)), (1, red_packet()),
+                                (49, red_packet(subtype=2003)), (49, "<msg><appmsg>"),
+                                (49, '<!DOCTYPE msg [<!ENTITY t "x">]>' + red_packet())):
+            with self.subTest(local_type=local_type, xml=xml[:50]):
+                self.assertIsNone(red_packet_metadata(local_type, xml))
+
+    def test_source_projects_a_red_packet_without_turning_it_into_a_link_or_media(self):
+        source = SourceSharedLinkProjectionTests()
+        source.setUp()
+        message = source.render(red_packet(), kind=8594229559345)
+        self.assertEqual(message["redPacket"], {"title": "恭喜发财，大吉大利", "greeting": "合成祝福"})
+        self.assertEqual((message["kind"], message["text"]), ("other", "合成祝福"))
+        self.assertNotIn("link", message)
+        self.assertNotIn("media", message)
+
+
+class TransferAndPatLineTests(unittest.TestCase):
+    """Added 2026-12-12: who paid whom, how much and in what state, written from the owner's side."""
+
+    @staticmethod
+    def transfer(code, fee="￥588.00", memo=""):
+        return (49 | 2000 << 32, f"<msg><appmsg><title>微信转账</title><type>2000</type><wcpayinfo>"
+                f"<paysubtype>{code}</paysubtype><feedesc><![CDATA[{fee}]]></feedesc>"
+                f"<pay_memo><![CDATA[{memo}]]></pay_memo></wcpayinfo></appmsg></msg>")
+
+    def test_started_accepted_and_returned_transfers_name_the_payer(self):
+        cases = (("1", False, "pending", "对方向我转账 ¥588.00，等待我收款"),
+                 ("8", True, "pending", "我向对方转账 ¥588.00，等待对方收款"),
+                 ("3", True, "accepted", "我收下了对方转来的 ¥588.00"),
+                 ("3", False, "accepted", "对方收下了我转的 ¥588.00"),
+                 ("4", False, "returned", "对方退还了我转的 ¥588.00"))
+        for code, from_self, state, text in cases:
+            with self.subTest(code=code, from_self=from_self):
+                local_type, content = self.transfer(code)
+                value = transfer_metadata(local_type, content, from_self)
+                self.assertEqual((value["state"], value["text"]), (state, "[转账] " + text))
+
+    def test_memo_and_non_transfers(self):
+        local_type, content = self.transfer("1", memo="饭钱")
+        self.assertTrue(transfer_metadata(local_type, content, False)["text"].endswith("，附言：饭钱"))
+        self.assertIsNone(transfer_metadata(49 | 5 << 32, content, False))
+        self.assertIsNone(transfer_metadata(1, content, False))
+        self.assertIsNone(transfer_metadata(local_type, "<msg><appmsg><type>2000</type></appmsg></msg>", False))
+
+    def test_pat_line_keeps_wechat_sentence(self):
+        self.assertEqual(pat_line('"小周" 拍了拍我'), "[拍一拍] 小周 拍了拍我")
+        self.assertEqual(pat_line(""), "[拍一拍] 对方拍了拍我")
 
 
 if __name__ == "__main__":

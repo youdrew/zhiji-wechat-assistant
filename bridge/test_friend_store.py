@@ -124,6 +124,21 @@ class MemoryTests(StoreCase):
             with self.subTest(bad=next(iter(bad))), self.assertRaises(CandidateError):
                 self.commit([{**self.candidate("对方喜欢跑步", "k3"), **bad}])
 
+    def test_supersede_preserves_evidence_and_blocks_duplicate_candidates(self):
+        self.assertEqual(self.commit([self.candidate("对方喜欢爬山", "original")]), 1)
+        created = self.store.memories(USER, ("pending",))[0]
+        self.store.decide(USER, created["id"], "confirm")
+        result = self.store.supersede(USER, created["id"], created["version"] + 1)
+        self.assertEqual(result, {"superseded": created["id"]})
+        saved = self.store.memory(USER, created["id"])
+        self.assertEqual((saved["status"], saved["version"]), ("superseded", 3))
+        self.assertEqual(len(self.store.evidence([created["id"]])[created["id"]]), 1)
+        self.assertEqual(self.store.memories(USER, ("confirmed",)), [])
+        self.assertEqual(self.store.memories(USER, ("superseded",))[0]["text"], "对方喜欢爬山")
+        self.assertEqual(self.commit([self.candidate("对方喜欢爬山", "new-proposal")]), 0)
+        with self.assertRaises(AdvisorError):
+            self.store.supersede(USER, created["id"], 2)
+
 
 class SettingsAndDraftTests(StoreCase):
     def test_goal_and_account_profile_use_version_checks(self):

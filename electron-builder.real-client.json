@@ -30,6 +30,8 @@
     "scripts/model-traces-window.cjs",
     "scripts/model-traces-preload.cjs",
     "scripts/image-preview.cjs",
+    "scripts/image-transfer.cjs",
+    "scripts/image-viewer-preload.cjs",
     "scripts/chat-link-host.cjs",
     "scripts/friend-windows.cjs",
     "scripts/friend-preload.cjs",

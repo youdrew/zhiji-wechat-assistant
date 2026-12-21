@@ -1,9 +1,6 @@
 """Live comparison contracts over synthetic chat and a deterministic fake encoder.
 
-These tests check route isolation, shared eligibility and current evidence, not
-the semantic quality of an actual model. No chat database or download is used.
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import tempfile
 import time
@@ -164,8 +161,7 @@ class ComparisonTests(unittest.TestCase):
         self.core.source = original_source
         self.core.encoder_hook = None
         self.build()
-        # Like the actual Core client, a disabled plugin rejects later API reads.
-        def disabled_scope():
+        def disabled_scope(account=None):
             raise CoreError(403, "plugin-disabled", "插件已停用")
         def revoked(kind, texts):
             if kind == "query":

@@ -1,7 +1,6 @@
 """Local-library application service; account checks precede all stored-data access.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import threading
 
@@ -17,10 +16,13 @@ from kyf_plugin.settings import read_settings
 
 from self_draft import DEPTHS, Draft, existing as draft_profile, depth as draft_depth, saved_view as draft_saved_view
 from self_model import failure, service_ready
+from self_agent_reply import REPLY_ENGINES, THINKING_SETTINGS, AgentTrial, agent_runnable, recent_conversations
 from self_tag_store import CATEGORIES, TagStore
 from self_tags import TagJob
-from self_trial import REPLY_DEPTH_SETTINGS, Simulation, Trial, conversation, eval_guard, depth as reply_depth
-from self_analysis_run import AnalysisRun, saved_outputs, selected_outputs, saved_view as analysis_saved_view
+from self_trial import (REPLY_DEPTH_SETTINGS, REPLY_SKIP_SETTINGS, SimulatedAutoReply, Simulation, Trial,
+                        conversation, eval_guard, trial_user, with_round, depth as reply_depth)
+from self_analysis_run import AnalysisRun, DEFAULT_OUTPUTS, OUTPUTS, selected_outputs, saved_view as analysis_saved_view
+from self_auto_update import AutoUpdate
 from self_progress import timed_view
 from self_contracts import now_ms
 
@@ -28,17 +30,28 @@ SETTINGS_FIELDS = {"analysisDepth": DEPTHS, "replyDepth": REPLY_DEPTH_SETTINGS, 
 
 
 class Service:
-    def __init__(self, plugin):
-        self.plugin = plugin
+    def __init__(self, plugin, changed=lambda account: None):
+        self.plugin, self.notify_changed = plugin, changed
         self.lock = threading.RLock()
         self.accounts = {}
         self.embeddings = {}
         self.drafts = {}
         self.trials = {}
         self.simulations = {}
+        self.eval_simulations = {}
         self.tag_stores = {}
         self.tag_jobs = {}
         self.analyses = {}
+        self.auto_update = AutoUpdate(self)
+
+    def _auto_busy(self, account):
+        with self.lock:
+            if any(jobs.get(account) is not None and jobs[account].running
+                   for jobs in (self.analyses, self.drafts, self.tag_jobs)):
+                return True
+            _store, worker = self.accounts[account]
+            embedding = self.embeddings[account]
+            return bool(worker.thread and worker.thread.is_alive() or embedding.thread and embedding.thread.is_alive())
 
     def _ensure_no_analysis(self, account):
         job = self.analyses.get(account)
@@ -67,7 +80,7 @@ class Service:
         refresh_history = params.get("refreshHistory", False)
         if type(refresh_history) is not bool:
             raise SelfError("invalid-request", "同步聊天记录的参数不正确")
-        outputs = selected_outputs(params.get("outputs", saved_outputs(store)))
+        outputs =selected_outputs(params.get("outputs", store.meta("selfAnalysisOutputs", list(DEFAULT_OUTPUTS))))
         current = self.plugin.core.self_profile(account)
         profile = draft_profile({key: params.get(key, current.get(key) or "") for key in ("background", "style")})
         _, tags = self._tags(account)
@@ -96,6 +109,7 @@ class Service:
             job = self.analyses[account] = AnalysisRun(self.plugin, store, account, profile, selected_depth,
                                                        tags, self.embeddings[account], track, outputs, months,
                                                        refresh_history=refresh_history)
+            job.on_update = lambda view: self.auto_update.updated(account, view)
             try:
                 job.start()
             except Exception as exc:
@@ -110,11 +124,11 @@ class Service:
             with self.lock, store.lock, store.db:
                 self._ensure_no_analysis(account)
                 store._meta("selfAnalysisOutputs", outputs)
-        result = {"outputs": saved_outputs(store)}
+        result = {"outputs": selected_outputs(store.meta("selfAnalysisOutputs", list(DEFAULT_OUTPUTS)), allow_empty=True)}
         try:
             result["depth"] = self._settings()["analysisDepth"]
         except Exception:
-            pass  # The page shows a plain settings link when the saved depth cannot be read.
+            pass
         return result
 
     def analysis_pause(self, account, params=None):
@@ -140,8 +154,6 @@ class Service:
             if job is not None and job.running:
                 if job.resume_output(output):
                     return self.analysis_status(account)
-        # Continuing one item runs only that item; the saved selection stays
-        # what the user ticked, so the next full run still covers the rest.
         return self.analyze(account, {**params, "outputs": [output]}, remember=False)
 
     def persona(self, account):
@@ -209,6 +221,45 @@ class Service:
         store, _ = self._account(account)
         save_period_edit(store, params.get("period"), params.get("field"), params.get("value"))
         result = periods_view(store, self._months())
+        self._scope(account)
+        return result
+
+    def attachment(self, account):
+        from self_attachment import attachment_view
+        store, _ = self._account(account)
+        result = attachment_view(store, self._months())
+        self._scope(account)
+        return result
+
+    def attachment_detail(self, account, params):
+        from self_attachment import attachment_detail
+        store, _ = self._account(account)
+        result = attachment_detail(store, params.get("period"), params.get("key"))
+        self._scope(account)
+        return result
+
+    def attachment_candidates(self, account, params):
+        from self_attachment import target_choices
+        from self_profile_corpus import ProfileCorpus
+        store, _ = self._account(account)
+        result = target_choices(ProfileCorpus(store), params.get("period"))
+        self._scope(account)
+        return result
+
+    def attachment_target(self, account, params):
+        from self_attachment import attachment_view, save_target
+        from self_profile_corpus import ProfileCorpus
+        store, _ = self._account(account)
+        save_target(store, ProfileCorpus(store), params.get("period"), params.get("users"))
+        result = attachment_view(store, self._months())
+        self._scope(account)
+        return result
+
+    def attachment_edit(self, account, params):
+        from self_attachment import attachment_view, save_attachment_edit
+        store, _ = self._account(account)
+        save_attachment_edit(store, params.get("period"), params.get("field"), params.get("value"))
+        result = attachment_view(store, self._months())
         self._scope(account)
         return result
 
@@ -291,12 +342,17 @@ class Service:
 
     def _account(self, account):
         self._scope(account)
+        created = False
         with self.lock:
             if account not in self.accounts:
-                store = Store(self.plugin.data_dir, account)
+                store = Store(self.plugin.data_dir, account, lambda: self.notify_changed(account))
                 self.accounts[account] = (store, Worker(self.plugin.core, store, account))
                 self.embeddings[account] = EmbeddingWorker(self.plugin.core, store, account, self.accounts[account][1])
-            return self.accounts[account]
+                created = True
+            entry = self.accounts[account]
+        if created:
+            self.auto_update.restore(account)
+        return entry
 
     def _profile(self, account):
         profile = self.plugin.core.self_profile(account)
@@ -367,8 +423,6 @@ class Service:
         store, worker = self._account(account)
         with self.lock, worker.lock:
             self._ensure_no_analysis(account)
-            # Semantic completion only backfills missing vectors; it must not
-            # rediscover chats or restart their history progress.
             if mode != "semantic":
                 worker.start(mode)
             self.embeddings[account].start()
@@ -453,59 +507,113 @@ class Service:
         return draft_depth(params["depth"] if "depth" in params else self._settings()["analysisDepth"])
 
     def reply(self, account, params):
-        """Start one 聊天试用 reply to the friend's last message; a running reply is returned instead.
-
-        Optional ``beforeTimeMs``/``excludeSampleIds``/``excludeMessageIds`` are evaluation-only
-        leak guards (protocol 3.3); absent keys keep the production behaviour unchanged.
-        """
-        turns = conversation(params)
-        level = reply_depth(params["depth"] if "depth" in params else self._settings()["replyDepth"])
+        """Start one 聊天试用 reply to the friend's last message; a running reply is returned instead."""
+        turns = with_round(conversation(params))
+        settings = self._settings()
+        level = reply_depth(params["depth"] if "depth" in params else settings["replyDepth"])
         guard = eval_guard(params)
+        user = trial_user(params)
         store, tags = self._tags(account)
+        engine, thinking, reply_skip = self._reply_choices(settings)
+        factory = None
+        if not guard and engine == "agent":
+            extras = {"recent_self": None, "recent_cache": None}
+            if store.counts()["samples"]:
+                recent = self._recent(account)
+                extras.update(recent_self=recent.usable(now_ms()), recent_cache=recent if recent.stale(now_ms()) else None)
+                if user is not None:
+                    cache = self._relationships(account)
+                    saved = cache.fresh(user, now_ms())
+                    extras.update(relationship=saved["text"] if saved else None, relationship_cache=None if saved else cache)
+
+            def factory(plugin, store, account, *args):
+                if agent_runnable(plugin):
+                    return AgentTrial(plugin, store, account, user, turns, tags, level, params.get("stickers"), thinking,
+                                      reply_skip, extras)
+                return Trial(plugin, store, account, *args)
         return self._start(account, store, self.trials, Trial, turns, tags, level, guard.get("beforeTimeMs"),
-                           guard.get("excludeSampleIds"), guard.get("excludeMessageIds"))
+                           guard.get("excludeSampleIds"), guard.get("excludeMessageIds"), params.get("stickers"), user,
+                           factory=factory)
+
+    @staticmethod
+    def _reply_choices(settings):
+        engine = settings.get("replyEngine") if settings.get("replyEngine") in REPLY_ENGINES else "agent"
+        thinking = settings.get("replyThinking") if settings.get("replyThinking") in THINKING_SETTINGS else "medium"
+        reply_skip = settings.get("replySkip") if settings.get("replySkip") in REPLY_SKIP_SETTINGS else "smart"
+        return engine, thinking, reply_skip
+
+    TRIAL_FRIENDS = 3000
+
+    def trial_friends(self, account):
+        self._scope(account)
+        friends = [row for row in recent_conversations(self.plugin.core, account) if isinstance(row.get("user"), str)
+                   and not row.get("isGroup") and not row["user"].endswith("@chatroom") and 1 <= len(row["user"]) <= 128]
+        return {"friends": [{"user": row["user"], "name": str(row.get("name") or row["user"])[:64]}
+                            for row in friends[:self.TRIAL_FRIENDS]]}
 
     def reply_status(self, account):
         return self._job_status(account, self.trials)
 
-    # 回复调研 for 分析与建议 (2026-11-09): several rounds may research at once, so jobs are kept by id.
     MAX_SIMULATIONS = 4
     KEEP_SIMULATIONS = 16
+    MAX_EVAL_SIMULATIONS = 2
+    KEEP_EVAL_SIMULATIONS = 16
 
     def simulate(self, account, user, params):
         """Start researching how the user would answer a real round from ``user``; returns the job view."""
         if not isinstance(user, str) or not user or user.endswith("@chatroom"):
             raise SelfError("invalid-request", "回复调研只用于私聊好友")
+        if "asAutoReply" in params and type(params["asAutoReply"]) is not bool:
+            raise SelfError("invalid-request", "asAutoReply 应为布尔值")
+        as_auto = params.get("asAutoReply") is True
+        guard = eval_guard(params)
+        evaluation = as_auto or bool(guard)
         turns = conversation(params)
-        level = reply_depth(params.get("depth", "deep"))
+        for original, turn in zip(params["messages"], turns):
+            if turn["from"] == "me" and original.get("autoReply") is True:
+                turn["autoReply"] = True
+        turns = with_round(turns)
+        if as_auto and turns[-1]["from"] == "friend":
+            turns[-1]["target"] = True
+        if as_auto and "depth" not in params:
+            level = reply_depth(self._settings()["replyDepth"])
+        else:
+            level = reply_depth(params.get("depth", "deep"))
         store, tags = self._tags(account)
         if store.counts()["samples"] == 0:
             raise SelfError("no-samples", "还没有可用的本人回复，请先建立知识库")
+        jobs = self.eval_simulations if evaluation else self.simulations
+        limit = self.MAX_EVAL_SIMULATIONS if evaluation else self.MAX_SIMULATIONS
+        keep = self.KEEP_EVAL_SIMULATIONS if evaluation else self.KEEP_SIMULATIONS
         with self.lock:
-            running = [job for job in self.simulations.values() if job.running]
-            if len(running) >= self.MAX_SIMULATIONS:
+            running = [job for job in jobs.values() if job.running]
+            if len(running) >= limit:
                 raise SelfError("service-busy", "回复调研同时进行的任务已满，请稍后重试")
         try:
             service_ready(self.plugin)
         except Exception as exc:
             raise SelfError(getattr(exc, "code", None) or "model-unavailable", failure(exc, Simulation.fallback)) from None
-        job = Simulation(self.plugin, store, account, user, turns, tags, level)
+        kind = SimulatedAutoReply if as_auto else Simulation
+        job = kind(self.plugin, store, account, user, turns, tags, level,
+                   before_time_ms=guard.get("beforeTimeMs"), exclude_sample_ids=guard.get("excludeSampleIds"),
+                   exclude_message_ids=guard.get("excludeMessageIds"), read_memories=not evaluation,
+                   evaluation=evaluation)
         with self.lock:
-            self.simulations[job.id] = job
-            for key in [key for key, item in self.simulations.items() if not item.running][:-self.KEEP_SIMULATIONS]:
-                del self.simulations[key]
+            jobs[job.id] = job
+            for key in [key for key, item in jobs.items() if not item.running][:-keep]:
+                del jobs[key]
         try:
             job.start()
         except Exception as exc:
             with self.lock:
-                self.simulations.pop(job.id, None)
+                jobs.pop(job.id, None)
             raise SelfError(getattr(exc, "code", None) or "self-simulate-failed", failure(exc, Simulation.fallback)) from None
         return job.view()
 
     def _simulation(self, account, user, params):
         self._scope(account)
         with self.lock:
-            job = self.simulations.get(params.get("id"))
+            job = self.simulations.get(params.get("id")) or self.eval_simulations.get(params.get("id"))
         if job is None or job.account != account or job.user != user:
             raise SelfError("not-found", "回复调研不存在或已结束")
         return job
@@ -517,6 +625,24 @@ class Service:
         job = self._simulation(account, user, params)
         job.cancel()
         return job.view()
+
+    def _relationships(self, account):
+        from kyf_plugin import account_dir
+        from self_relationship import RelationshipCache
+        with self.lock:
+            caches = self.__dict__.setdefault("_relationship_caches", {})
+            if account not in caches:
+                caches[account] = RelationshipCache(account_dir(self.plugin.data_dir, account) / "relationships")
+            return caches[account]
+
+    def _recent(self, account):
+        from kyf_plugin import account_dir
+        from self_recent import RecentCache
+        with self.lock:
+            caches = self.__dict__.setdefault("_recent_caches", {})
+            if account not in caches:
+                caches[account] = RecentCache(account_dir(self.plugin.data_dir, account) / "recent-self")
+            return caches[account]
 
     def _tags(self, account):
         store, _ = self._account(account)
@@ -567,7 +693,7 @@ class Service:
         tags.edit(params.get("action"), params.get("name"), params.get("category"))
         return self.tags(account)
 
-    def _start(self, account, store, jobs, kind, *args):
+    def _start(self, account, store, jobs, kind, *args, factory=None):
         with self.lock:
             if kind in (Draft, TagJob):
                 self._ensure_no_analysis(account)
@@ -586,7 +712,7 @@ class Service:
             job = jobs.get(account)
             if job is not None and job.running:
                 return job.view()
-            job = jobs[account] = kind(self.plugin, store, account, *args)
+            job = jobs[account] = (factory or kind)(self.plugin, store, account, *args)
         try:
             job.start()
         except Exception as exc:
@@ -613,8 +739,6 @@ class Service:
                      params.get("profileVersion") == profile["version"] and
                      params.get("sourceFingerprint") == common["sourceFingerprint"] and
                      retrieval.validate(params.get("sources", [])))
-            # Never hold SQLite locks across source calls. Re-read the stamps
-            # after verification in case reset/profile editing happened in flight.
             profile = self._profile(account)
             common.update(generation=store.meta("generation", 0), revision=store.meta("revision", 0),
                           sourceFingerprint=store.meta("source"), profileVersion=profile["version"])
@@ -628,8 +752,6 @@ class Service:
         search_params = {**params, "limit": min(4, integer(params.get("limit"), 4, 1, 8))}
         search_params.pop("onlyUser", None)
         if params.get("preferSameContact") is True and user:
-            # 分析与建议 (2026-11-09): how the user answered this same friend comes first; other
-            # contacts only fill the remaining places.
             own = retrieval.search({**search_params, "onlyUser": True}, user)
             mode = retrieval.mode
             rest = retrieval.search(search_params, user) if len(own) < search_params["limit"] else []
@@ -660,16 +782,17 @@ class Service:
         return result
 
     def changed(self, account, user):
-        with self.lock:
-            entry = self.accounts.get(account)
-            if entry:
-                entry[0].mark_stale(user)
+        store, _ = self._account(account)
+        store.mark_stale(user)
+        self.auto_update.changed(account)
 
     def close(self):
+        self.auto_update.close()
         with self.lock:
             entries = [(account, *value) for account, value in self.accounts.items()]
             self.accounts.clear()
             for job in [*self.drafts.values(), *self.trials.values(), *self.simulations.values(),
+                        *self.eval_simulations.values(),
                         *self.tag_jobs.values(), *self.analyses.values()]:
                 job.cancel()
         for account, store, worker in entries:

@@ -1,14 +1,11 @@
 """Background vector backfill, independently paused from Core's shared download.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import threading
 
 from self_contracts import Stopped, now_ms
 from self_vectors import BATCH_SIZE, VectorStore, model_info
 
-# One pending scan reads the whole sample library (about a second at 70k samples),
-# so it fetches this many rows and embeds them in BATCH_SIZE requests.
 PENDING_SCAN = 512
 RETRY_DELAYS = (1, 2, 4)
 TRANSIENT_ERRORS = frozenset(("core-unavailable", "gateway-unavailable", "embedding-timeout", "embedding-unavailable"))
@@ -26,8 +23,6 @@ def status(core, account):
         value = core.embedding_status(account)
         if not isinstance(value, dict):
             return dict(UNAVAILABLE)
-        # Stable, bounded public metadata only; never propagate internal paths or
-        # exception strings which may contain machine-specific information.
         return {key: value.get(key) for key in ("state", "ready", "modelId", "revision", "dimensions",
                                                "totalBytes", "downloadedBytes", "error")}
     except Exception:
@@ -49,6 +44,7 @@ class EmbeddingWorker:
         with self.store.lock, self.store.db:
             self.store._meta("embeddingRun", {**self.store.meta("embeddingRun", {}), "state": state,
                                                "error": error, "errorCode": None, "updatedAt": now_ms(), **progress})
+        self.store.changed()
 
     def start(self):
         with self.lock:
@@ -63,7 +59,7 @@ class EmbeddingWorker:
     def pause(self):
         with self.lock:
             self.cancel.set()
-            self.store.samples_changed.set()  # wake a waiting backfill so it sees the pause now
+            self.store.samples_changed.set()
             if self.store.meta("embeddingRun", {}).get("state") in ("waiting", "indexing"):
                 self._state("paused")
 
@@ -88,8 +84,6 @@ class EmbeddingWorker:
                     raise Stopped() from None
 
     def _status(self):
-        # The public status helper deliberately hides transport errors. The
-        # worker must preserve their codes long enough to retry safely.
         return self._retry(lambda: self.core.embedding_status(self.account))
 
     def close(self):
@@ -142,9 +136,6 @@ class EmbeddingWorker:
             while True:
                 self.check()
                 if not queue and not dirty:
-                    # While chat indexing is producing new pages, keep waiting so one
-                    # click also embeds later contacts and later pages; rescan only
-                    # after the indexer actually stored samples.
                     indexing = bool(self.history.thread and self.history.thread.is_alive() and
                                     not self.history.cancel.is_set())
                     dirty = self.store.samples_changed.wait(1.0 if indexing else 0)
@@ -188,7 +179,7 @@ class EmbeddingWorker:
                     indexed += self._batch_indexed(vectors, rows, info, count_source) - before
                     self._state("indexing", done=indexed, total=total)
                     if saved < len(rows):
-                        dirty = True  # rows that changed while queued are found by the next scan
+                        dirty = True
         except Stopped:
             pass
         except Exception as exc:

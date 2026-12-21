@@ -1,8 +1,6 @@
 """自我剖析·时间线: time math, validation, merge, edits and version conflicts on synthetic data only.
 
-Fake responses test validation and caching, not the model's semantic accuracy.
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import datetime
 import json
 import sys
@@ -15,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "plugin-sdk/python"), str(ROOT / "plugins/kyf.self-analysis/backend"),
                 str(ROOT / "plugins/kyf.self-analysis/tests")]
+from kyf_plugin import ModelError
 from self_contracts import SelfError
 from self_service import Service
 from self_store import Store
@@ -24,23 +23,29 @@ from self_timeline import (TIMELINE_ASSIGN, TIMELINE_MERGE, TIMELINE_REVIEW, TIM
 from self_timeline_store import BUILTIN_TRACKS, TimelineStore
 
 DAY = 86_400_000
-BASE = 1_700_000_000_000  # 2023-11-14 late evening UTC; local dates come from time.localtime
+BASE = 1_700_000_000_000
 
 
 class _FakeModels:
     """Replies keyed by system prompt; records every system prompt it was asked."""
 
-    def __init__(self, replies=None, service=None):
+    def __init__(self, replies=None, service=None, cuts=None):
         self.replies, self.systems, self.calls = dict(replies or {}), [], []
         self.service_value = service
+        self.cuts, self.caps = dict(cuts or {}), []
 
     def service(self):
         return dict(self.service_value) if self.service_value is not None else {"contextTokens": 32768}
 
     def generate(self, context, request, step=None):
-        self.systems.append(request.get("system"))
-        self.calls.append((request.get("system"), request.get("prompt")))
-        return {"text": self.replies.get(request.get("system"), json.dumps({"merge": [], "assign": []}))}
+        system = request.get("system") or ""
+        self.systems.append(system)
+        rules = system.split("\n\n上一轮", 1)[0]
+        self.calls.append((rules, request.get("prompt")))
+        self.caps.append(request.get("maxOutputTokens"))
+        if len(self.caps) in self.cuts:
+            raise ModelError("output-truncated", "模型输出达到长度上限被截断", partial=self.cuts[len(self.caps)])
+        return {"text": self.replies.get(rules, json.dumps({"merge": [], "assign": []}))}
 
 
 class _JobContext:
@@ -88,7 +93,6 @@ def parse_reply(*events):
 
 
 def plugin_stub(data_dir):
-    # Only data_dir is used by store-level tests; jobs get their own stubs below.
     return SimpleNamespace(data_dir=Path(data_dir), log=lambda *args: None)
 
 
@@ -179,7 +183,7 @@ class StoreTests(unittest.TestCase):
 
     def test_delete_track_with_unknown_name_is_a_noop(self):
         timeline = TimelineStore(self.store)
-        timeline.delete_track("不存在的主线")  # must not raise IndexError
+        timeline.delete_track("不存在的主线")
         self.assertNotIn("不存在的主线", timeline.track_names())
 
     def test_restore_clears_the_deleted_anchor_set(self):
@@ -222,7 +226,6 @@ class TimeMathTests(unittest.TestCase):
                          4 * DAY + DAY - 1)
 
     def test_relative_phrases_are_computed_from_the_said_date(self):
-        # BASE is 2023-11-14/15 local; the program, not the model, owns the arithmetic.
         resolved = resolve_relative("去年", BASE)
         self.assertEqual(resolved[2], "year")
         self.assertEqual(display_when(*resolved).startswith("2022"), True)
@@ -245,7 +248,6 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(event["startMs"], resolve_relative("上个月", BASE)[0], "a wrong model date must lose")
 
     def test_relative_matching_takes_the_longest_expression(self):
-        # 上周五是那一天，不是整个上周；上上周三差两周；去年底落在 12 月。
         resolved = resolve_relative("上周五", BASE)
         self.assertEqual(resolved[2], "day")
         self.assertEqual(datetime.date.fromtimestamp(resolved[0] / 1000).weekday(), 4)
@@ -259,16 +261,13 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(resolve_relative("下下周", BASE)[0], resolve_relative("下周", BASE)[0] + 7 * DAY)
 
     def test_model_about_precision_survives_and_non_relative_infers(self):
-        # “约某年”不再被抹掉（doc 2.1）。
         about = parse_events([window_item(0, "我2018年前后搬去了成都", identifier="m1")])(
             parse_reply(model_event(0, title="搬家", track="居住迁移", phrase="", when="2018", precision="about")))
         self.assertEqual(about["events"][0]["precision"], "about")
-        # 非相对表达由模型推断：精度降一级并标 inferred（doc 2.2）。
         inferred = parse_events([window_item(0, "我大三那年去了成都", identifier="m1")])(
             parse_reply(model_event(0, title="上学", track="学业", phrase="", when="2020-06-15", precision="day")))
         event = inferred["events"][0]
         self.assertEqual((event["precision"], event["inferred"]), ("month", True))
-        # 程序解析出来的相对时间不算推断。
         relative = parse_events([window_item(0, "我上个月去了日本", identifier="m1")])(
             parse_reply(model_event(0, phrase="上个月")))
         self.assertFalse(relative["events"][0]["inferred"])
@@ -341,7 +340,6 @@ class OrganizeTests(unittest.TestCase):
         self.assertEqual(merged["status"], "occurred", "a later result settles a plan (doc 3.5)")
 
     def test_periods_pair_start_and_end_and_states_stay_open(self):
-        # 真实输入是归并事件（没有顶层 messageId）：时期锚定必须走事件自己的 id。
         periods = build_periods([merged(candidate(0, "入职A", 100, track="工作", kind="start")),
                                  merged(candidate(1, "离职A", 200, track="工作", kind="end")),
                                  merged(candidate(2, "在杭州上班", 300, track="工作", kind="state"))])
@@ -407,7 +405,6 @@ class OrganizeTests(unittest.TestCase):
                 store.close()
 
     def test_two_events_from_one_message_do_not_collide_on_the_primary_key(self):
-        # 一条消息说两件事：依据集合相同 → 折叠为一行，而不是 UNIQUE constraint 整轮失败。
         with tempfile.TemporaryDirectory() as temp:
             plugin = SimpleNamespace(models=_FakeModels({}), log=lambda *args: None)
             store = Store(Path(temp), "synthetic-account")
@@ -445,7 +442,6 @@ class OrganizeTests(unittest.TestCase):
                 job.work(_JobContext())
                 self.assertNotIn(TIMELINE_MERGE, models.systems, "a protected candidate never reaches the merge model")
                 self.assertEqual(len(timeline.events()), 2, "a user-confirmed event must not be merged away")
-                # 换一批标题不同、依据相同的候选重跑，用户改过的字段仍在。
                 timeline.add_edit("event", "edit", "user-title", anchors=("m0",), fields={"title": "本科毕业"},
                                   track="学业")
                 timeline.stage([(2, "fp-c", item)])
@@ -474,7 +470,6 @@ class OrganizeTests(unittest.TestCase):
                 timeline.activate()
                 timeline.save(timeline.pending(10), [{"events": [dict(candidate(0, "毕业", BASE, track="学业", identifier="m0")),
                                                                   dict(candidate(1, "开店", BASE + 10 * DAY, track="工作事业", identifier="m1"))]}])
-                # 用户手动把 m0 的事件改到自定义主线：它不再参与改归。
                 timeline.add_edit("event", "edit", "user", anchors=("m0",), fields={"track": "创业"}, track="学业")
                 TimelineOrganize(plugin, store, "synthetic-account", None, {}).work(_JobContext())
                 view = _apply_edits(timeline, timeline.events())
@@ -486,7 +481,6 @@ class OrganizeTests(unittest.TestCase):
                 store.close()
 
     def test_organize_builds_periods_from_start_end_state_and_manual_events(self):
-        # 回归：归并事件与手工事件都没有顶层 messageId，时期构建不得索引它（曾以 KeyError 整轮失败）。
         with tempfile.TemporaryDirectory() as temp:
             plugin = SimpleNamespace(models=_FakeModels({}), log=lambda *args: None)
             store = Store(Path(temp), "synthetic-account")
@@ -599,8 +593,8 @@ class OrganizeTests(unittest.TestCase):
 class ExtractionRunTests(unittest.TestCase):
     """Full TimelineExtract runs on synthetic corpus rows with a scripted model."""
 
-    def run_extract(self, store, depth, models, rows=None):
-        corpus = _CorpusStub(rows or [_corpus_row()])
+    def run_extract(self, store, depth, models, rows=None, corpus=None):
+        corpus = corpus or _CorpusStub(rows or [_corpus_row()])
         job = TimelineExtract(SimpleNamespace(models=models, log=lambda *args: None), store, "synthetic-account",
                               corpus, {}, selected_depth=depth)
         job.work(_JobContext())
@@ -629,7 +623,6 @@ class ExtractionRunTests(unittest.TestCase):
                 self.assertEqual(len(models.calls), 4)
                 self.run_extract(store, "basic", models)
                 self.assertEqual(len(models.calls), 4, "a verified no-event answer remains cached")
-                # Older releases left failures as done without a cache row.
                 with store.lock, store.db:
                     store.db.execute("DELETE FROM timeline_cache")
                 self.run_extract(store, "basic", models)
@@ -648,7 +641,6 @@ class ExtractionRunTests(unittest.TestCase):
                 timeline = TimelineStore(store)
                 self.assertFalse(timeline.meta("prepared", False))
                 self.assertEqual(timeline.active_counts()["total"], 0)
-                # Recover the prior release's exact interruption state as well.
                 with store.lock, store.db:
                     timeline._meta("prepared", True)
                 self.run_extract(store, "basic", models)
@@ -694,11 +686,46 @@ class ExtractionRunTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_a_reply_cut_with_no_text_widens_the_output_cap_and_keeps_the_batch(self):
+        """思考模型把输出预算全花在推理上：没有正文说明预算太小，不是批次太大。"""
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp), "synthetic-account")
+            try:
+                models = _FakeModels({TIMELINE_WINDOW: parse_reply()}, service=self.service(tokens=1000000),
+                                     cuts={1: None})
+                with patch.object(TimelineExtract, "_batch", side_effect=lambda pending, limit: pending[:1]):
+                    self.run_extract(store, "basic", models, rows=self.two_rows())
+                self.assertEqual(sorted(models.caps), [4096, 32768, 32768],
+                                 "the cut call is retried at the full budget and later calls start there")
+                self.assertEqual(TimelineStore(store).active_counts(), {"total": 2, "done": 2})
+            finally:
+                store.close()
+
+    def test_a_cut_that_delivered_text_still_asks_for_a_shorter_answer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp), "synthetic-account")
+            try:
+                models = _FakeModels({TIMELINE_WINDOW: parse_reply()}, service=self.service(tokens=1000000),
+                                     cuts={1: '{"events":[{"i":0,"title":"去日'})
+                self.run_extract(store, "basic", models, rows=self.two_rows())
+                self.assertEqual(models.caps, [4096, 4096], "a long answer is never given more room")
+                self.assertIn("上一轮输出达到长度上限被截断", models.systems[1])
+                self.assertEqual(TimelineStore(store).active_counts(), {"total": 2, "done": 2})
+            finally:
+                store.close()
+
+    def test_the_settings_the_fingerprints_are_cut_from_do_not_move_with_the_request_budget(self):
+        small = TimelineExtract._settings(SimpleNamespace(depth="deep"), {"contextTokens": 32768})
+        self.assertEqual(small["outputTokens"], 4096)
+        large = TimelineExtract._settings(SimpleNamespace(depth="deep"), {"contextTokens": 1000000})
+        self.assertEqual(large["outputTokens"], 4096, "a larger context must not move the fingerprinted budget")
+        self.assertEqual(large["room"], 60000, "a 1M context keeps the room the windows were cut for")
+
     def test_route_revision_change_keeps_the_extraction_cache(self):
         """网关换路顶高 route_revision 与联动 service fingerprint：不属内容身份，不得作废已提取窗口。"""
-        def service(actual_model="synthetic-model-a", route_revision=25, fingerprint="route-fp-25"):
+        def service(actual_model="fixture-model", route_revision=25, fingerprint="route-fp-25"):
             return {"id": "synthetic-source", "model": "local-default", "contextTokens": 1000000,
-                    "actualModel": actual_model, "backendId": "synthetic-backend",
+                    "actualModel": actual_model, "backendId": "glm",
                     "routeRevision": route_revision, "fingerprint": fingerprint}
         replies = {TIMELINE_WINDOW: parse_reply(model_event(0, phrase="上个月", importance="important")),
                    TIMELINE_REVIEW: parse_reply()}
@@ -709,20 +736,226 @@ class ExtractionRunTests(unittest.TestCase):
                 self.run_extract(store, "deep", models)
                 first_run_calls = len(models.systems)
                 self.assertGreater(first_run_calls, 0)
-                # 上游网关换路：route_revision 与 service fingerprint 变化，actualModel 不变。
                 models.service_value = service(route_revision=39, fingerprint="route-fp-39")
                 self.run_extract(store, "deep", models)
                 self.assertEqual(len(models.systems), first_run_calls,
                                  "路由细节变化必须命中缓存，绝不能重提取")
-                # settings 里也不应再出现路由细节键。
                 settings = TimelineExtract._settings(SimpleNamespace(depth="deep"), models.service())
                 self.assertNotIn("routeRevision", settings)
                 self.assertNotIn("fingerprint", settings)
-                # 内容身份（actualModel）变了仍须作废旧缓存。
                 models.service_value = service(actual_model="other-model")
                 self.run_extract(store, "deep", models)
-                self.assertGreater(len(models.systems), first_run_calls,
-                                   "actualModel 变化必须重新提取")
+                self.assertEqual(len(models.systems), first_run_calls,
+                                 "换模型不得重新提取已完成的窗口")
+                self.assertEqual(TimelineStore(store).meta("settings")["actualModel"], "other-model")
+            finally:
+                store.close()
+
+    def two_rows(self):
+        return [_corpus_row(rowid=1, text="我上个月去了日本玩", identifier="m1"),
+                _corpus_row(rowid=2, text="我去年换了工作", identifier="m2")]
+
+    @staticmethod
+    def service(actual_model="fixture-model", tokens=32768):
+        return {"id": "synthetic-source", "model": "local-default", "contextTokens": tokens,
+                "actualModel": actual_model, "backendId": "glm"}
+
+    @staticmethod
+    def windows(store):
+        return store.rows("SELECT position,message_id,fingerprint,item,done FROM timeline_active ORDER BY position")
+
+    @staticmethod
+    def leave_pending(store, rows):
+        """An interrupted pass: the second window was never committed."""
+        with store.lock, store.db:
+            store.db.execute("UPDATE timeline_active SET done=0 WHERE position=?", (rows[1]["position"],))
+            store.db.execute("DELETE FROM timeline_cache WHERE fingerprint=?", (rows[1]["fingerprint"],))
+
+    def test_only_the_model_identity_changes_keeps_every_staged_window_and_result(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp), "synthetic-account")
+            try:
+                models = _FakeModels({TIMELINE_WINDOW: parse_reply()}, service=self.service())
+                self.run_extract(store, "basic", models, rows=self.two_rows())
+                before = self.windows(store)
+                self.leave_pending(store, before)
+                calls = len(models.calls)
+                models.service_value = self.service(actual_model="other-model")
+                self.run_extract(store, "basic", models, rows=self.two_rows())
+                self.assertEqual(len(models.calls) - calls, 1, "only the pending window is extracted again")
+                after = self.windows(store)
+                self.assertEqual([(row["position"], row["fingerprint"], row["item"]) for row in after],
+                                 [(row["position"], row["fingerprint"], row["item"]) for row in before])
+                self.assertEqual([row["done"] for row in after], [1, 1])
+                self.assertEqual(TimelineStore(store).meta("settings")["actualModel"], "other-model")
+            finally:
+                store.close()
+
+    def test_a_larger_budget_keeps_every_staged_window_and_result(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp), "synthetic-account")
+            try:
+                models = _FakeModels({TIMELINE_WINDOW: parse_reply()}, service=self.service())
+                self.run_extract(store, "basic", models, rows=self.two_rows())
+                before, staged_room = self.windows(store), TimelineStore(store).meta("stagedRoom")
+                self.leave_pending(store, before)
+                calls = len(models.calls)
+                models.service_value = self.service(tokens=1000000)
+                self.run_extract(store, "basic", models, rows=self.two_rows())
+                self.assertEqual(len(models.calls) - calls, 1)
+                after = self.windows(store)
+                self.assertEqual([(row["position"], row["fingerprint"], row["item"]) for row in after],
+                                 [(row["position"], row["fingerprint"], row["item"]) for row in before])
+                self.assertEqual(TimelineStore(store).meta("stagedRoom"), staged_room, "a larger room re-stages nothing")
+                self.assertEqual(TimelineStore(store).meta("settings")["contextTokens"], 1000000)
+            finally:
+                store.close()
+
+    def test_a_smaller_budget_keeps_finished_messages_and_restages_only_the_rest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp), "synthetic-account")
+            try:
+                models = _FakeModels({TIMELINE_WINDOW: parse_reply()}, service=self.service(tokens=1000000))
+                self.run_extract(store, "basic", models, rows=self.two_rows())
+                before, staged_room = self.windows(store), TimelineStore(store).meta("stagedRoom")
+                self.leave_pending(store, before)
+                models.service_value = self.service(tokens=8192)
+                small = TimelineExtract._settings(SimpleNamespace(depth="basic"), models.service())
+                self.assertLess(small["room"], staged_room)
+                self.run_extract(store, "basic", models, rows=self.two_rows())
+                after = self.windows(store)
+                kept = [row for row in after if row["message_id"] == before[0]["message_id"]]
+                restaged = [row for row in after if row["message_id"] != before[0]["message_id"]]
+                self.assertEqual([(row["position"], row["fingerprint"], row["item"], row["done"]) for row in kept],
+                                 [(before[0]["position"], before[0]["fingerprint"], before[0]["item"], 1)])
+                self.assertEqual(len(restaged), 1)
+                self.assertNotIn(restaged[0]["fingerprint"], {row["fingerprint"] for row in before})
+                positions = [row["position"] for row in after]
+                self.assertEqual(len(positions), len(set(positions)), "positions never collide")
+                self.assertGreater(restaged[0]["position"], before[0]["position"])
+                self.assertEqual(TimelineStore(store).meta("stagedRoom"), small["room"])
+                self.assertEqual(len(list(TimelineStore(store).records())), 2)
+            finally:
+                store.close()
+
+    def test_dropping_unfinished_windows_marks_the_snapshot_unprepared(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp), "synthetic-account")
+            try:
+                models = _FakeModels({TIMELINE_WINDOW: parse_reply()}, service=self.service())
+                self.run_extract(store, "basic", models, rows=self.two_rows())
+                before = self.windows(store)
+                self.leave_pending(store, before)
+                timeline = TimelineStore(store)
+                position = timeline.drop_unfinished(dict(timeline.meta("settings")))
+                self.assertFalse(timeline.meta("prepared"), "a half-filled snapshot is never prepared")
+                self.assertEqual(position, before[0]["position"] + 1)
+                self.assertEqual([row["position"] for row in self.windows(store)], [before[0]["position"]])
+            finally:
+                store.close()
+
+    def test_changed_rules_or_corpus_still_restage_the_whole_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp), "synthetic-account")
+            try:
+                models = _FakeModels({TIMELINE_WINDOW: parse_reply()}, service=self.service())
+                corpus = _CorpusStub(self.two_rows())
+                corpus.revision = 1
+                corpus.meta = lambda key, default=None: ("synthetic-source" if key == "source" else
+                                                         corpus.revision if key == "revision" else default)
+                self.run_extract(store, "basic", models, corpus=corpus)
+                before, calls = self.windows(store), len(models.calls)
+                changed_rules = "另一套合成时间线规则"
+                models.replies[changed_rules] = parse_reply()
+                with patch("self_timeline.TIMELINE_WINDOW", changed_rules):
+                    self.run_extract(store, "basic", models, corpus=corpus)
+                changed = self.windows(store)
+                self.assertTrue(all(new["fingerprint"] != old["fingerprint"] for new, old in zip(changed, before)))
+                self.assertGreater(len(models.calls), calls)
+                calls = len(models.calls)
+                corpus.revision = 2
+                with patch.object(corpus, "iter_messages", wraps=corpus.iter_messages) as reads:
+                    self.run_extract(store, "basic", models, corpus=corpus)
+                self.assertGreater(reads.call_count, 0, "a new revision must re-read and re-stage the corpus")
+                self.assertEqual(len(models.calls), calls, "identical windows still hit the content cache")
+            finally:
+                store.close()
+
+    def test_an_uncached_done_window_is_pending_again_after_a_model_change(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp), "synthetic-account")
+            try:
+                models = _FakeModels({TIMELINE_WINDOW: parse_reply()}, service=self.service())
+                self.run_extract(store, "basic", models, rows=self.two_rows())
+                before = self.windows(store)
+                with store.lock, store.db:
+                    store.db.execute("DELETE FROM timeline_cache WHERE fingerprint=?", (before[0]["fingerprint"],))
+                calls = len(models.calls)
+                models.service_value = self.service(actual_model="other-model")
+                self.run_extract(store, "basic", models, rows=self.two_rows())
+                self.assertEqual(len(models.calls) - calls, 1, "a failed call is never kept as a result")
+                self.assertEqual([row["done"] for row in self.windows(store)], [1, 1])
+                self.assertEqual(len(list(TimelineStore(store).records())), 2)
+            finally:
+                store.close()
+
+    def test_a_changed_chat_restages_only_that_chat_and_matches_a_full_restage(self):
+        import copy
+        from test_tag_corpus import Corpus, own
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp), "synthetic-account")
+            try:
+                models = _FakeModels({TIMELINE_WINDOW: parse_reply()}, service=self.service())
+                corpus = Corpus([own(1, "我上个月去了日本玩"), own(2, "周末去爬山", user="other"),
+                                 own(3, "我去年换了工作"), own(4, "下周再约", user="other")])
+                self.run_extract(store, "basic", models, corpus=corpus)
+                changed = copy.deepcopy(corpus.messages)
+                changed[3]["text"] = "下周六再约"
+                changed.append(own(5, "约好了", user="other"))
+                corpus.change(changed)
+                calls = len(models.calls)
+                with patch.object(corpus, "iter_messages", wraps=corpus.iter_messages) as reads,                         patch.object(corpus, "messages_by_rowid", wraps=corpus.messages_by_rowid) as hydrated:
+                    job = self.run_extract(store, "basic", models, corpus=corpus)
+                self.assertEqual(reads.call_count, 0, "an unchanged chat is never read again")
+                self.assertEqual(sorted(rowid for call in hydrated.call_args_list for rowid in call.args[0]), [2, 4, 5])
+                self.assertEqual(job.data.get("restagedChats"), 1)
+                self.assertEqual(len(models.calls) - calls, 1)
+                incremental = self.windows(store)
+                self.assertEqual([json.loads(row["message_id"])[1] for row in incremental], ["m1", "m2", "m3", "m4", "m5"])
+                self.assertEqual(TimelineStore(store).meta("corpusRevision"), corpus.meta("revision"))
+                corpus.metadata["revision"] += 1
+                with patch.object(corpus, "iter_messages", wraps=corpus.iter_messages) as reads:
+                    self.run_extract(store, "basic", models, corpus=corpus)
+                self.assertGreater(reads.call_count, 0)
+                self.assertEqual(self.windows(store), incremental, "incremental and full re-stage give the same snapshot")
+            finally:
+                store.close()
+
+    def test_an_interrupted_incremental_restage_keeps_the_previous_snapshot(self):
+        import copy
+        from test_tag_corpus import Corpus, own
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp), "synthetic-account")
+            try:
+                models = _FakeModels({TIMELINE_WINDOW: parse_reply()}, service=self.service())
+                corpus = Corpus([own(1, "我上个月去了日本玩"), own(2, "周末去爬山", user="other")])
+                self.run_extract(store, "basic", models, corpus=corpus)
+                before, revision = self.windows(store), TimelineStore(store).meta("corpusRevision")
+                changed = copy.deepcopy(corpus.messages)
+                changed[1]["text"] = "周末去海边"
+                corpus.change(changed)
+                with patch.object(TimelineStore, "activate", side_effect=RuntimeError("synthetic interruption")):
+                    with self.assertRaises(RuntimeError):
+                        self.run_extract(store, "basic", models, corpus=corpus)
+                timeline = TimelineStore(store)
+                self.assertEqual((self.windows(store), timeline.meta("corpusRevision")), (before, revision))
+                self.assertTrue(timeline.meta("prepared"))
+                self.assertEqual(timeline.rows("SELECT count(*) n FROM timeline_staging")[0]["n"], 0)
+                calls = len(models.calls)
+                with patch.object(corpus, "iter_messages", wraps=corpus.iter_messages) as reads:
+                    self.run_extract(store, "basic", models, corpus=corpus)
+                self.assertEqual(reads.call_count, 0)
+                self.assertEqual(len(models.calls) - calls, 1)
             finally:
                 store.close()
 
@@ -746,7 +979,7 @@ class ServiceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.plugin = SimpleNamespace(data_dir=Path(self.temp.name), log=lambda *args: None,
-                                      core=SimpleNamespace(scope=lambda: {"account": "synthetic-account"}, get=lambda path: {"revision": 0, "values": {
+                                      core=SimpleNamespace(scope=lambda account=None: {"account": "synthetic-account"}, get=lambda path: {"revision": 0, "values": {
                                           "analysisDepth": "deep", "replyDepth": "standard", "analysisGrain": "6"}}))
         self.service = Service(self.plugin)
         self.account = "synthetic-account"
@@ -851,7 +1084,6 @@ class ServiceTests(unittest.TestCase):
         timeline = self.seed()
         self.service.timeline_edit(self.account, {"target": "event", "action": "edit", "id": "e1",
                                                   "fields": {"title": "硕士毕业"}})
-        # 重新分析后同一依据换了事件 id，再改一次也要生效，而不是被旧行盖住。
         timeline.replace_events([{"id": "e9", "title": "毕业", "track": "学业", "startMs": 100, "precision": "day",
                                   "evidence": [{"messageId": "m1", "time": 100}]}])
         result = self.service.timeline_edit(self.account, {"target": "event", "action": "edit", "id": "e9",
@@ -939,7 +1171,6 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual((result["events"][0]["title"], result["events"][0]["importance"]), ("硕士毕业", "important"))
         result = self.service.timeline_undo(self.account, {})
         event = result["events"][0]
-        # 回到完全没修改过的样子：字段、确认状态都还原，不只是把值改回去。
         self.assertEqual((event["title"], event["level"], event["edited"]), ("毕业", "possible", []))
         self.assertEqual(result["version"], version + 4)
         self.assertIsNone(self.service.timeline_undo(self.account, {})["undone"])

@@ -1,9 +1,10 @@
 """Account-local SQLite index. Every page and its extraction checkpoint commit together.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
+import sqlite3
 import threading
+from pathlib import Path
 
 from kyf_plugin import account_dir, connect
 from self_contracts import SelfError, now_ms
@@ -35,18 +36,16 @@ CREATE TABLE IF NOT EXISTS exclusions(sample_id TEXT PRIMARY KEY,updated_ms INTE
 
 
 class Store:
-    def __init__(self, data_dir, account):
+    def __init__(self, data_dir, account, changed=lambda: None):
+        self.changed = changed
         self.path = account_dir(data_dir, account) / "self-analysis.sqlite3"
         self.lock = threading.RLock()
-        # Set whenever a sample may need a vector, so the semantic backfill waits
-        # instead of rescanning every sample while nothing new arrives.
         self.samples_changed = threading.Event()
         self.db = connect(self.path)
+        self._reader, self._reader_lock = None, threading.Lock()
         with self.lock, self.db:
             self.db.executescript(SCHEMA)
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(conversations)")}
-            # latest: the directory's newest source row; indexed: the source highwater of the
-            # last complete read. Equal values let an incremental build skip the chat.
             for column in ("latest", "indexed"):
                 if column not in columns:
                     self.db.execute(f"ALTER TABLE conversations ADD COLUMN {column} TEXT")
@@ -57,10 +56,26 @@ class Store:
     def close(self):
         with self.lock:
             self.db.close()
+        with self._reader_lock:
+            if self._reader is not None:
+                self._reader.close()
+                self._reader = None
 
     def rows(self, query, values=()):
         with self.lock:
             return [dict(row) for row in self.db.execute(query, values)]
+
+    def rows_readonly(self, query, values=()):
+        """Run one pure read on a second connection, without taking the store lock."""
+        with self._reader_lock:
+            if self._reader is None:
+                try:
+                    self._reader = sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True,
+                                                   check_same_thread=False, timeout=15)
+                    self._reader.row_factory = sqlite3.Row
+                except sqlite3.Error:
+                    return self.rows(query, values)
+            return [dict(row) for row in self._reader.execute(query, values)]
 
     def meta(self, key, default=None):
         rows = self.rows("SELECT value FROM meta WHERE key=?", (key,))
@@ -79,7 +94,8 @@ class Store:
             build = self.meta("build", {"state": "idle", "phase": "discovering"})
             build.update(changes, updatedAt=now_ms())
             self._meta("build", build)
-            return build
+        self.changed()
+        return build
 
     def begin(self, mode):
         with self.lock, self.db:
@@ -89,7 +105,6 @@ class Store:
             if mode == "retry" and old.get("phase") == "done":
                 self.db.execute("UPDATE conversations SET state='pending',error=NULL,verified_seq=0 WHERE state='failed'")
                 return self.update_build(state="running", phase="indexing", error=None)
-            # Directory is reconciled only when the complete snapshot is received.
             generation = self.meta("catalogGeneration", 0) + 1
             self._meta("catalogGeneration", generation)
             if mode == "full":
@@ -161,11 +176,7 @@ class Store:
                          "ORDER BY updated_ms IS NOT NULL,user LIMIT ?", (limit,))
 
     def skip_unchanged(self):
-        """Finish chats whose newest source row, per this build's directory, was already read.
-
-        Their samples stay as they are; each one is still checked against its original
-        message whenever retrieval returns it.
-        """
+        """Finish chats whose newest source row, per this build's directory, was already read."""
         with self.lock, self.db:
             return self.db.execute(
                 "UPDATE conversations SET state='done',error=NULL WHERE state IN ('pending','reading') AND "
@@ -258,7 +269,6 @@ class Store:
         with self.lock, self.db:
             self.db.execute("UPDATE conversations SET stale=1 WHERE user=?", (user,))
             if self.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='profile_corpus_conversations'"):
-                # A chat finished earlier in an open sync round is read again for its new messages.
                 self.db.execute("UPDATE profile_corpus_conversations SET state='pending',gap=NULL,ceiling=NULL,unread=0,"
                                 "partial=0 WHERE user=? AND state='done'", (user,))
 

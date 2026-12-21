@@ -1,5 +1,5 @@
 // Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-// Public v2.1.0 plugin definitions; in-page synthetic configuration only.
+// Synthetic configuration based on the 2.4.0 community plugin manifests.
 window.ZhijiDemoPlugins = [
   {
     "id": "kyf.advisor",
@@ -61,17 +61,55 @@ window.ZhijiDemoPlugins = [
   {
     "id": "kyf.message-insights",
     "name": "分析与建议",
-    "version": "0.2.0",
-    "description": "为开启的好友的每条新消息生成解读和三条回复建议；结果默认收起，不会自动发送",
+    "version": "0.4.0",
+    "description": "按好友分别开启整轮消息解读和回复建议。每轮建议提供三种可放入草稿的回复方案。",
     "contributes": {
       "settings": {
         "schema": 1,
-        "description": "仅对你在聊天中手动开启的好友生效，仍为每条消息生成三条可复制建议；不会自动发送。",
+        "description": "在好友聊天的输入框工具栏分别开启“分析”和“建议”。两项都按轮处理你上次回复后对方连续发来的消息。",
         "groups": [
           {
-            "id": "replies",
-            "title": "回复建议",
+            "id": "analysis",
+            "title": "分析",
+            "description": "解读本轮消息的意思，并标出仍不确定的地方。",
             "fields": [
+              {
+                "key": "quietSeconds",
+                "title": "等对方说完（秒）",
+                "type": "integer",
+                "default": 20,
+                "minimum": 5,
+                "maximum": 300,
+                "description": "分析和建议共用这段等待时间。对方发来新消息时重新计时。"
+              }
+            ]
+          },
+          {
+            "id": "replies",
+            "title": "建议",
+            "description": "每轮生成三种回复方案，可逐句复制或放入草稿。",
+            "fields": [
+              {
+                "key": "replyDepth",
+                "title": "回复分析深度",
+                "type": "select",
+                "default": "standard",
+                "description": "越深越像你，也越慢。深度会先用自我剖析的资料（时间线、你过去的真实回复）调研你可能怎么回，再给三种方案。",
+                "options": [
+                  {
+                    "value": "basic",
+                    "label": "基础：直接生成，最快"
+                  },
+                  {
+                    "value": "standard",
+                    "label": "标准：先思考再写"
+                  },
+                  {
+                    "value": "deep",
+                    "label": "深度：先调研你会怎么回"
+                  }
+                ]
+              },
               {
                 "key": "replyStyle",
                 "title": "默认回复语气",
@@ -112,8 +150,8 @@ window.ZhijiDemoPlugins = [
   {
     "id": "kyf.friend-analysis",
     "name": "知己分析",
-    "version": "0.2.0",
-    "description": "按好友分析近期概述、关系记忆候选、性格与三观、聊天互动与关系趋势",
+    "version": "0.3.0",
+    "description": "按好友分析近期概述、关系记忆候选、性格与关系动机、三观、聊天互动与关系趋势，并可模拟对话",
     "contributes": {
       "settings": {
         "schema": 1,
@@ -128,7 +166,7 @@ window.ZhijiDemoPlugins = [
                 "title": "自动增量更新",
                 "type": "boolean",
                 "default": true,
-                "description": "打开已经分析过的好友，或修改其关系记忆与资料时，符合小量更新条件才自动分析。关闭后仍可手动分析；正在运行的任务继续完成。"
+                "description": "已经成功分析过的好友收到新消息后，在安静期结束且符合小量更新条件时后台自动增量分析；打开好友或修改其关系记忆与资料也会检查。首次分析仍需手动开始，关闭后仍可手动分析；正在运行的任务继续完成。"
               }
             ]
           }
@@ -181,8 +219,8 @@ window.ZhijiDemoPlugins = [
   {
     "id": "kyf.self-analysis",
     "name": "自我剖析",
-    "version": "0.9.0",
-    "description": "统一同步本人聊天，增量更新资料、标签、性格倾向、性格时间线、三观、三观时间线和表达知识库；保留人工修正与原文依据",
+    "version": "0.10.0",
+    "description": "统一同步本人聊天，增量更新资料、标签、性格与关系动机、时间线、依恋、三观和表达知识库；保留人工修正与原文依据",
     "contributes": {
       "settings": {
         "schema": 1,
@@ -191,6 +229,13 @@ window.ZhijiDemoPlugins = [
             "id": "analysis",
             "title": "自我剖析",
             "fields": [
+              {
+                "key": "autoUpdate",
+                "title": "自动增量更新",
+                "type": "boolean",
+                "default": true,
+                "description": "首次统一分析成功后，在后台按安静周期增量更新；关闭后不启动新任务。"
+              },
               {
                 "key": "analysisDepth",
                 "title": "分析深度",
@@ -266,6 +311,64 @@ window.ZhijiDemoPlugins = [
                   {
                     "value": "deep",
                     "label": "深度"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "autoReply",
+            "title": "自动回复",
+            "fields": [
+              {
+                "key": "replyEngine",
+                "title": "回复方式",
+                "type": "select",
+                "default": "agent",
+                "options": [
+                  {
+                    "value": "agent",
+                    "label": "Agent：先查资料再回"
+                  },
+                  {
+                    "value": "single",
+                    "label": "单次生成（更快）"
+                  }
+                ]
+              },
+              {
+                "key": "replyThinking",
+                "title": "思考强度",
+                "type": "select",
+                "default": "medium",
+                "options": [
+                  {
+                    "value": "low",
+                    "label": "低（不思考，最快）"
+                  },
+                  {
+                    "value": "medium",
+                    "label": "中"
+                  },
+                  {
+                    "value": "high",
+                    "label": "高"
+                  }
+                ]
+              },
+              {
+                "key": "replySkip",
+                "title": "遇到不该回的情况",
+                "type": "select",
+                "default": "smart",
+                "options": [
+                  {
+                    "value": "smart",
+                    "label": "智能判断（对方情绪激动或问到敏感问题时不回，留给你）"
+                  },
+                  {
+                    "value": "force",
+                    "label": "强制回复（不管情况都直接回）"
                   }
                 ]
               }

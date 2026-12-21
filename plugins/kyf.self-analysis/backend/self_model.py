@@ -1,11 +1,6 @@
 """Shared model-job plumbing for 自我剖析: one account-scoped job runs as a Core task.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-
-The page starts a job and polls ``view()``; results stay in the plugin process.
-Model calls carry the task's execution token, and failures are reported as short
-public categories because provider bodies may contain private request data.
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import re
 import subprocess
@@ -18,10 +13,6 @@ from self_contracts import SelfError, now_ms
 
 ATTEMPTS = 2
 _CLIENTS_LOCK = threading.Lock()
-# The SDK waits for a reply without a deadline; after an interrupted upstream
-# stream (or a restarted gateway) that reply never comes. Past this long a call
-# counts as a timeout and frees its worker thread: healthy calls finish within
-# about four minutes, and evidence windows are requeued at five.
 CALL_DEADLINE_SECONDS = 330
 RETRYABLE_HTTP = (408, 429, 500, 502, 503, 504)
 
@@ -70,8 +61,6 @@ class _JobModelClient(ModelClient):
             return super()._start()
 
     def close(self):
-        # Closing stdin alone waits for Node's pending requests. A hung response
-        # must release the real worker and its pipe, not just the Python caller.
         with self.lock:
             self.retired = True
             process, self.process = self.process, None
@@ -97,10 +86,7 @@ class _JobModelClient(ModelClient):
 
 
 def retry_unavailable(action, attempts=7):
-    """A long sweep makes thousands of loopback calls; one Core blip must not kill it.
-
-    Core can stay unreachable for tens of seconds while it is busy, so the waits
-    grow to about one minute in total before the stage reports the failure."""
+    """A long sweep makes thousands of loopback calls; one Core blip must not kill it."""
     for attempt in range(attempts):
         try:
             return action()
@@ -110,8 +96,6 @@ def retry_unavailable(action, attempts=7):
             time.sleep(min(15, 2 ** attempt))
 
 
-# Core answers these when the unified gateway is starting, switching models or its
-# ``/models`` probe misses its two-second deadline under load.
 GATEWAY_CODES = ("gateway-start", "gateway-unavailable", "upstream-unavailable")
 
 
@@ -164,6 +148,8 @@ def failure(exc, fallback="生成未完成，请重试"):
         return "模型服务连接失败或繁忙，请稍后重试"
     if isinstance(exc, SelfError):
         return exc.message
+    if type(status) is int and 400 <= status < 600:
+        return f"模型服务返回错误（HTTP {status}），请检查模型设置中的地址和模型名"
     return fallback
 
 
@@ -188,7 +174,6 @@ def format_amend(request, note):
     """Build a ``generate`` amend that appends the rejection reason to the system prompt."""
     def amend(exc):
         if getattr(exc, "code", None) == "output-truncated":
-            # The answer was cut at the cap, not rejected: only a shorter one passes.
             return {**request, "system": request["system"] +
                     "\n\n上一轮输出达到长度上限被截断，本轮必须把输出压缩到要求的字数以内。"}
         detail = getattr(exc, "detail", None)
@@ -221,9 +206,15 @@ class Job:
     def _set(self, **changes):
         with self.lock:
             self.data.update(changes)
+        self._checkpoint()
         observer = getattr(self, "on_update", None)
         if observer is not None:
             observer(self.view())
+        if self.store is not None:
+            self.store.changed()
+
+    def _checkpoint(self):
+        """Persist resumable jobs before announcing their revision."""
 
     def start(self):
         _task, self.context = self.plugin.start_task(self.account, None, kind=self.task_kind, title=self.title,
@@ -267,8 +258,7 @@ class Job:
             return "failed"
 
     def _models(self):
-        """This thread's own SDK client: one SDK model worker process carried only two
-        requests at a time on the live run, so parallel stages give each thread its own."""
+        """Use a distinct SDK client per worker thread during parallel stages."""
         models = self.plugin.models
         if not isinstance(models, ModelClient):
             return models
@@ -328,27 +318,19 @@ class Job:
         except BaseException:
             call.set()
             self._discard_models(models)
-            # A killed worker wakes the SDK pipe waiter. Discovery is separately
-            # bounded by CoreClient; a retired client cannot spawn a late worker.
             thread.join(timeout=1)
             raise
         if "error" in box:
             raise box["error"]
         return box["value"]
 
+    def retry_fits(self, _call_ms):
+        """Whether another model call taking about ``_call_ms`` still has time; jobs with a deadline override."""
+        return True
+
     def generate(self, context, request, step, parse, amend=None, salvage=None,
                  refocus=("invalid-output", "empty-response")):
-        """Retry on retryable failures; ``amend(exc)`` may refocus a rejected-format retry.
-
-        Unusable output gets one more try than transport blips: an interrupted
-        upstream stream arrives as truncated text rather than an error, so the
-        format path also absorbs random mid-stream cuts (live GLM 2026-10-28).
-        ``refocus`` names the codes that earn that extra try and the amended
-        request: a reply the provider cut at its output cap belongs to it only
-        where the caller cannot do better (the evidence stage halves its batch
-        instead), and the text it did deliver stays available for the salvage.
-        ``salvage(raw)`` is the last resort once every try was rejected: it
-        turns the final raw reply into a result or raises the honest error."""
+        """Retry on retryable failures; ``amend(exc)`` may refocus a rejected-format retry."""
         attempts, attempt, extra = ATTEMPTS, 0, True
         raws = []
         while True:
@@ -367,8 +349,6 @@ class Job:
             except Exception as exc:
                 code, status = getattr(exc, "code", None), getattr(exc, "http_status", None)
                 if code == "output-truncated":
-                    # The cut text is still the model's own answer: keep it so the
-                    # salvage fallback can use it instead of losing the whole reply.
                     partial = getattr(exc, "partial", None)
                     if isinstance(partial, str) and partial.strip():
                         raws.append(partial)
@@ -376,14 +356,13 @@ class Job:
                     status in RETRYABLE_HTTP
                 last = attempt + 1 >= attempts
                 if last and extra and code in refocus:
-                    attempts += 1  # one extra fresh call plus the amend reason beats a second cut
+                    attempts += 1
                     extra = False
                     last = False
+                if retry and not last and not self.retry_fits(max(0, now_ms() - started)):
+                    last = True
                 if last or not retry:
                     if last and salvage is not None and raws:
-                        # The last try may itself be a mid-stream cut that never even
-                        # delivered text, so salvage prefers the newest usable reply
-                        # and falls back to earlier ones from this call.
                         for candidate in reversed(raws):
                             if not candidate:
                                 continue

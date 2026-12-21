@@ -6,7 +6,7 @@
   const A = window.FriendApp;
   const TAGS = ["基本信息", "经历", "性格", "爱好", "偏好与忌口", "边界", "共同事件"];
   const PAGE = 50;
-  const M = { pending: [], confirmed: [], total: 0, version: 0, loading: false, request: 0,
+  const M = { pending: [], confirmed: [], superseded: [], total: 0, version: 0, loading: false, request: 0,
     editing: new Map(), adding: false, ignored: null, overview: null, pendingShown: PAGE };
   const page = () => A.byId("pageMemory");
   const evidenceWords = { changed: "原文已变化", missing: "原文当前缺失", recalled: "原文已撤回",
@@ -32,6 +32,7 @@
       M.confirmed = reset ? confirmed.items : M.confirmed.concat(confirmed.items);
       M.total = confirmed.total;
       M.version = confirmed.memoryVersion;
+      if (reset) M.superseded = (await loadList("superseded", 0, 200)).items;
     } catch (error) {
       if (request === M.request && !A.masked) A.toast(error.message || "记忆读取失败");
     } finally {
@@ -81,7 +82,7 @@
       } else if (item.status === "pending") {
         actions.append(A.button("忽略", "fa-plain", () => decide(item, "ignore")));
       } else if (item.status === "confirmed") {
-        actions.append(A.button("编辑", "fa-plain", () => startEdit(item)), A.button("删除", "fa-plain", () => remove(item)));
+        actions.append(A.button("编辑", "fa-plain", () => startEdit(item)), A.button("作废", "fa-plain", () => supersede(item)), A.button("删除", "fa-plain", () => remove(item)));
       }
     }
     main.append(body, actions);
@@ -174,7 +175,13 @@
       if (M.confirmed.length < M.total)
         root.append(A.button(`加载更多（还有 ${M.total - M.confirmed.length} 条）`, "fa-plain", () => load(false)));
     }
-    if (!M.pending.length && !M.confirmed.length && !M.adding && !M.loading) {
+    if (M.superseded.length) {
+      const details = A.el("details", "fa-details");
+      details.append(A.el("summary", "", `已作废 ${M.superseded.length} 条`));
+      details.append(group("原记录与证据仍保留", M.superseded));
+      root.append(details);
+    }
+    if (!M.pending.length && !M.confirmed.length && !M.superseded.length && !M.adding && !M.loading) {
       const empty = A.el("div", "fa-empty");
       const built = M.overview?.memory?.built;
       empty.append(A.el("p", "", built ? "还没有记忆。可以手动新增，或等有新聊天时再分析。" :
@@ -220,6 +227,10 @@
     if (!window.confirm(`${verb}所选范围内的 ${count} 条候选？${action === "batch-confirm" ? "需要单独选择的矛盾候选会跳过。" : ""}`)) return;
     return mutate(items ? { action, ids: items.map(item => item.id) } :
       { action, scope, expectedMemoryVersion: M.version }, `已${verb}`);
+  }
+  function supersede(item) {
+    if (!window.confirm("作废这条记忆？之后不会再用于回复或自动提出相同内容；原记录和证据仍会保留。")) return;
+    return mutate({ action: "supersede", id: item.id, expectedVersion: item.version }, "已作废");
   }
   function remove(item) {
     if (!window.confirm("删除这条记忆？之后不会再自动提出相同内容。不会删除微信原记录、助手对话或联系目标。")) return;

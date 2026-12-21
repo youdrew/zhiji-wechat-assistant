@@ -1,13 +1,6 @@
 """本人标签: find the account owner's interests, habits and similar traits in every chat.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-
-One Core background task runs three resumable phases: read every chat (groups
-included) and keep the owner's own text messages with a little context; ask the
-reply model for tags with message evidence; then merge duplicate names within
-each category. Progress is saved after every page and batch, so a paused or
-interrupted run continues where it stopped, and later runs read only new messages.
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import copy
 import hashlib
 import json
@@ -69,8 +62,8 @@ into 和 from 只能用输入中原样的标签名。只输出 JSON：{"merge":[
 
 
 def _text(row):
-    """Plain typed text only; media, system and forwarded rows are neither tags nor context."""
-    if row.get("kind") != "text" or row.get("side") not in ("self", "other") or type(row.get("time")) is not int:
+    """Plain typed text only; media, system, forwarded and AI-sent rows are neither tags nor context."""
+    if row.get("autoReply") is True or row.get("kind") != "text" or row.get("side") not in ("self", "other") or type(row.get("time")) is not int:
         return None
     text = row.get("text")
     if not isinstance(text, str) or not text.strip() or MARKUP.search(text):
@@ -89,6 +82,9 @@ def candidates(rows, carry, user, group, consume=None):
     tail, found = list(carry), []
     count = len(rows) if consume is None else consume
     for index, row in enumerate(rows[:count]):
+        if row.get("autoReply") is True:
+            tail = []
+            continue
         text = _text(row)
         if text is None:
             continue
@@ -98,6 +94,8 @@ def candidates(rows, carry, user, group, consume=None):
             following = []
             following_seq = row["seq"]
             for later in rows[index + 1:]:
+                if later.get("autoReply") is True:
+                    break
                 later_text = _text(later)
                 if later_text is None:
                     continue
@@ -233,7 +231,7 @@ class TagJob(Job):
                                  error=self.data.get("error"),
                                  **({"completedAt": self.data["finishedAt"]} if state == "done" else {}))
             except Exception:
-                pass  # the database closes with the plugin; saved progress is enough to continue
+                pass
 
     def work(self, context):
         if self.corpus is not None:
@@ -280,8 +278,6 @@ class TagJob(Job):
         try:
             context_tokens = self.plugin.models.service().get("contextTokens")
         except Exception:
-            # Source invalidation must still happen while the model is unavailable.
-            # The generation stage reports the connection failure after syncing.
             context_tokens = (self.store.meta("tagCorpusSettings", {}) or {}).get("contextTokens")
         settings = {"depth": self.selected_depth, "corpusVersion": self.corpus.meta("version"),
                     "contextTokens": context_tokens,
@@ -308,8 +304,6 @@ class TagJob(Job):
                 for side in ("before", "after"):
                     context_identity[side] = [{key: value for key, value in item.items() if key != "seq"}
                                               for item in data[side]]
-                # Projection sequences can change after a historical deletion.
-                # Source identities, timestamps, attribution and text must match.
                 material.update(context=context_identity, source=source, settings=settings)
                 digest = hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
                 found.append({**row, "context_data": data, "input_digest": digest,
@@ -355,7 +349,6 @@ class TagJob(Job):
             except Cancelled:
                 raise
             except Exception as exc:
-                # Do not keep arbitrary exception text: it may quote a message or a path.
                 code = getattr(exc, "code", None)
                 if code in SOURCE_ERRORS:
                     raise SelfError(code, "聊天来源不可用或已切换，恢复连接后可继续") from None
@@ -393,8 +386,6 @@ class TagJob(Job):
             rows = [item for item in page.get("messages", []) if item["seq"] <= ceiling]
             if not rows or rows[0]["seq"] <= after or any(a["seq"] >= b["seq"] for a, b in zip(rows, rows[1:])):
                 raise SelfError("invalid-page", "消息分页没有前进")
-            # Leave two source rows for the next page so the final candidates
-            # can see a reply even when a page boundary splits the exchange.
             consumed = len(rows) if rows[-1]["seq"] >= ceiling else max(1, len(rows) - FOLLOWUP_ROWS)
             found, carry = candidates(rows, carry, user, bool(row["is_group"]), consume=consumed)
             lines = [{"seq": item["seq"], "time": item["time"], "line": _line(item, text, bool(row["is_group"]))}
@@ -544,7 +535,7 @@ class TagJob(Job):
             except SelfError as exc:
                 if exc.code != "invalid-output":
                     raise
-                groups = []  # an unusable answer leaves this category's names as they were
+                groups = []
             self._check_corpus(context)
             for into, sources in groups:
                 self.tags.merge(into, sources)

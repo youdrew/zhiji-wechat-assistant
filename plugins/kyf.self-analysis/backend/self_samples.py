@@ -1,9 +1,6 @@
 """Streaming conversation-to-reply pairs; carry state survives page boundaries.
 
-Only attributable plain text is a style example. System/forward/media rows are
-barriers, never treated as the account owner's prose. No inference is used.
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import hashlib
 import json
 import re
@@ -43,7 +40,7 @@ def terms(text):
 
 
 def _plain(row, user, account=None):
-    if (row.get("group") or row.get("kind") != "text" or row.get("side") not in ("self", "other") or
+    if (row.get("autoReply") is True or row.get("group") or row.get("kind") != "text" or row.get("side") not in ("self", "other") or
             not isinstance(row.get("text"), str) or not row["text"].strip() or len(row["text"]) > MAX_REPLY or
             type(row.get("time")) is not int or row["time"] <= 0):
         return None
@@ -62,9 +59,6 @@ def _plain(row, user, account=None):
     if source_kind not in (None, "wechat") or meta.get("conversationId") not in (None, user):
         return None
     sender = row.get("senderId") or meta.get("senderId")
-    # Account is a database-directory identity, not necessarily the WeChat wxid.
-    # Core's attributed side is authoritative; compare sender fields only to
-    # each other, never guess a wxid from the directory/account identifier.
     if account and (meta.get("accountId") not in (None, account) or
                     (row.get("senderId") and meta.get("senderId") and row["senderId"] != meta["senderId"]) or
                     (row["side"] == "self" and not sender and not
@@ -85,7 +79,6 @@ def _sample(pending, user, source, epoch):
     if not before or not replies or pending.get("overflow"):
         return None
     reply = "\n".join(row["text"] for row in replies)
-    # A very long run is not truncated into a misleading style exemplar.
     if len(reply) > MAX_REPLY:
         return None
     prompt = "\n".join(("本人：" if row["side"] == "self" else "对方：") + row["text"] for row in before)
@@ -101,11 +94,7 @@ def _sample(pending, user, source, epoch):
 
 
 def extract(rows, carry, user, source, epoch, account=None):
-    """Return upsertable samples and a small durable carry; deterministic on retry.
-
-    The last reply run is provisional: another self message on the next page
-    updates the same sample ID instead of creating a duplicate.
-    """
+    """Return upsertable samples and a small durable carry; deterministic on retry."""
     carry = json.loads(json.dumps(carry or {"tail": [], "pending": None}))
     tail, pending = carry.get("tail", []), carry.get("pending")
     samples, skipped = {}, 0
@@ -131,8 +120,6 @@ def extract(rows, carry, user, source, epoch, account=None):
             pending = None
         elif pending is not None:
             pending["reply"].append(row)
-            # Bound checkpoint size for unusually long monologues; such runs are
-            # deliberately excluded until a new incoming turn begins.
             if len(pending["reply"]) > MAX_TURN or sum(len(x["text"]) for x in pending["reply"]) > MAX_REPLY:
                 identifier = hashlib.sha256(json.dumps(
                     [source, user, pending["reply"][0]["id"]], ensure_ascii=False).encode()).hexdigest()

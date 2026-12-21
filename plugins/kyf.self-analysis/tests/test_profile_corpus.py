@@ -1,7 +1,6 @@
 """Full-profile source coverage tests using synthetic chats and a temporary DB only.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import copy
 import hashlib
 import json
@@ -100,7 +99,6 @@ class AuditedCore(Core):
     def history_conversations(self, account, after=None, limit=500):
         result = super().history_conversations(account, after, limit)
         if self.directory_latest:
-            # The source's newest row, in the same encoding as a projection highwater.
             for row in result["conversations"]:
                 size = len(self.originals[row["user"]])
                 row["latest"] = json.dumps([size, row["user"], size])
@@ -159,6 +157,37 @@ class AuditedCore(Core):
         return {"results": response}
 
 
+class ReceiptCore(AuditedCore):
+    """Core with automatic-reply receipts: each chat's ``autoReplyRevision`` and the rows it marks."""
+    def __init__(self, live):
+        super().__init__(live)
+        self.receipts = {}
+
+    def mark(self, user, seq):
+        for rows in (self.live[user], self.originals[user]):
+            for row in rows:
+                if row["seq"] == seq:
+                    row["autoReply"] = True
+        self.receipts[user] = self.receipts.get(user, 0) + 1
+
+    def history_status(self, account, user, fresh=False, audit=False, audit_highwater=None):
+        return {**super().history_status(account, user, fresh, audit, audit_highwater),
+                "autoReplyRevision": self.receipts.get(user, 0)}
+
+
+class ListingReceiptCore(ReceiptCore):
+    def __init__(self, live):
+        super().__init__(live)
+        self.listed = []
+
+    def history_auto_replies(self, account, user):
+        self.listed.append(user)
+        return {"sourceFingerprint": self.source, "epoch": f"epoch-{self.epochs.get(user, 0)}",
+                "autoReplyRevision": self.receipts.get(user, 0),
+                "messages": [{"id": row["id"], "seq": row["seq"]} for row in self.live[user]
+                             if row.get("autoReply") and row["side"] == "self"]}
+
+
 def external(identifier, order, text, sender="self", **extra):
     return {"id": identifier, "sourceId": "source-a", "order": f"000000000000:{order:012d}", "text": text,
             "sender": sender, "kind": "text", "time": None, **extra}
@@ -203,6 +232,19 @@ class ProfileCorpusTests(unittest.TestCase):
     def reader(self, core, **options):
         return Reader(core, "synthetic-account", self.corpus, self.context, self.progress.append, **options)
 
+    def test_voice_form_and_context_are_evidence_but_generated_voice_is_excluded(self):
+        voice = {"kind": "voice", "durationMs": 2400}
+        core = Core({"friend": [
+            message(1, "方便说说吗", "other"),
+            message(2, "[语音]", kind="other", media=voice),
+            message(3, "[语音]", kind="other", media=voice, autoReply=True)]})
+        counts = self.reader(core).run()
+        rows = self.corpus.iter_messages()
+        self.assertEqual(counts["ownMessages"], 1)
+        self.assertIn("[发送语音，2.4秒]", rows[0]["text"])
+        self.assertIn("内容未知", rows[0]["text"])
+        self.assertIn("方便说说吗", rows[0]["context"])
+
     def test_full_text_short_opening_groups_and_context_survive_pagination(self):
         long_text = "长消息" * 500
         core = Core({"friend": [message(1, "好"), message(2, "？"), message(3, "🙂"),
@@ -239,7 +281,6 @@ class ProfileCorpusTests(unittest.TestCase):
         self.assertEqual([row["text"] for row in external_rows], ["好呀，我最喜欢爬山", "我晚点回你"])
         self.assertEqual(external_rows[0]["name"], "合成外部好友（合成来源·外部聊天）")
         self.assertEqual(external_rows[0]["time_ms"], 0)
-        # Untimed screenshots still give each line its on-screen neighbors.
         self.assertEqual([item["text"] for item in external_rows[0]["context_before"]], ["周末去爬山吗"])
         self.assertEqual([item["speaker"] for item in external_rows[0]["context_before"]], ["对方"])
         self.assertEqual([item["text"] for item in external_rows[0]["context_after"]], ["我晚点回你"])
@@ -255,7 +296,6 @@ class ProfileCorpusTests(unittest.TestCase):
         kept = {row["id"]: row["rowid"] for row in self.corpus.iter_messages()}
         revision = self.corpus.meta("revision")
         core.histories["friend-x"]["messages"][0]["text"] = "更正后的话"
-        # A new round re-reads WeChat; the external chat never reaches WeChat status or verification.
         self.reader(core).run(resume=False)
         rows = {row["id"]: row for row in self.corpus.iter_messages()}
         self.assertEqual(rows['["external:source-a", "m1"]']["text"], "更正后的话")
@@ -336,7 +376,6 @@ class ProfileCorpusTests(unittest.TestCase):
         with self.assertRaises(Cancelled):
             self.reader(core).run()
         self.assertEqual(self.corpus.counts()["ownMessages"], 2)
-        # A new wrapper over the same DB restores durable page/carry state.
         self.corpus = ProfileCorpus(self.store)
         self.context.cancelled.clear()
         core.hook = None
@@ -652,6 +691,35 @@ class ProfileCorpusTests(unittest.TestCase):
         self.assertEqual([item["text"] for item in rows[0]["context_after"]], ["对方回应", "我的补充"])
         self.assertGreater(self.corpus.meta("revision"), revision)
 
+    def test_changes_are_recorded_chat_by_chat_and_unattributed_ones_hide_them(self):
+        core = Core({"friend": [message(1, "我的看法")], "other": [message(1, "另一段聊天")]})
+        self.reader(core).run()
+        revision = self.corpus.meta("revision")
+        self.assertEqual(self.corpus.changed_since(revision), set())
+        core.live["friend"].extend([message(2, "对方回应", "other"), message(3, "我的补充")])
+        self.reader(core).run()
+        self.assertEqual(self.corpus.changed_since(revision), {"friend"})
+        rows = self.corpus.iter_messages()
+        self.assertEqual(self.corpus.messages_by_rowid([row["rowid"] for row in reversed(rows)]), rows)
+        self.assertEqual(self.corpus.message_users(), [{key: row[key] for key in ("rowid", "id", "user")} for row in rows])
+        self.assertEqual(self.corpus.changed_since(self.corpus.meta("revision")), set())
+        self.assertIsNone(self.corpus.changed_since(self.corpus.meta("revision") + 1), "a future revision is unknown")
+        self.assertIsNone(self.corpus.changed_since(None))
+        later = self.corpus.meta("revision")
+        self.corpus.reset()
+        self.assertIsNone(self.corpus.changed_since(later), "a reset is not attributable to any chat")
+        self.assertEqual(self.corpus.changed_since(self.corpus.meta("revision")), set())
+
+    def test_a_corpus_from_before_chat_tracking_cannot_answer_for_earlier_revisions(self):
+        core = Core({"friend": [message(1, "我的看法")]})
+        self.reader(core).run()
+        with self.store.lock, self.store.db:
+            self.store.db.execute("DELETE FROM profile_corpus_meta WHERE key='wholeRevision'")
+            self.corpus._meta("revision", 7)
+        reopened = ProfileCorpus(self.store)
+        self.assertIsNone(reopened.changed_since(6))
+        self.assertEqual(reopened.changed_since(7), set())
+
     def test_epoch_rebuild_reconciles_by_identity_without_replacing_unchanged_rowids(self):
         core = Core({"friend": [message(1, "保留的本人文字"), message(2, "将删除的本人文字"), message(3, "第三条")]})
         self.reader(core).run()
@@ -830,6 +898,187 @@ class ProfileCorpusTests(unittest.TestCase):
         self.assertIn("乙新增", [row["text"] for row in self.corpus.iter_messages()])
         self.assertFalse(self.corpus.round_open())
 
+    def test_new_receipt_rereads_only_that_chat_in_place_and_drops_the_ai_message(self):
+        core = ReceiptCore({"a": [message(1, "我自己写的"), message(2, "收到", "other"), message(3, "替我回的话"),
+                                  message(4, "好的", "other")],
+                            "b": [message(1, "乙")]})
+        core.directory_latest = True
+        self.reader(core).run()
+        self.assertIn("替我回的话", [row["text"] for row in self.corpus.iter_messages()])
+        revision = self.corpus.meta("revision", 0)
+        core.source_revision = "source-revision-2"
+        core.pages.clear()
+        core.prepared.clear()
+        core.mark("a", 3)
+        counts = self.reader(core).run()
+        texts = [row["text"] for row in self.corpus.iter_messages()]
+        self.assertNotIn("替我回的话", texts)
+        self.assertEqual(sorted(texts), sorted(["我自己写的", "乙"]))
+        self.assertEqual(counts["ownMessages"], 2)
+        self.assertEqual(core.prepared, ["a"], "only the chat with a new receipt is read again")
+        self.assertEqual(core.rebuilds, [], "Core's projection is not rebuilt for a receipt")
+        self.assertGreater(self.corpus.meta("revision", 0), revision, "analyses on the corpus see the change")
+        context = [row["text"] for row in self.corpus.rows("SELECT text FROM profile_corpus_context WHERE user='a'")]
+        self.assertNotIn("替我回的话", context)
+        core.pages.clear()
+        core.prepared.clear()
+        self.reader(core).run()
+        self.assertEqual((core.prepared, core.pages), ([], []), "the same receipts read nothing again")
+
+    def snapshot(self, corpus):
+        """Everything a read leaves for analysis, without row identities or bookkeeping rounds."""
+        def rows(query):
+            return [tuple(row.values()) for row in corpus.rows(query)]
+        return {"messages": rows("SELECT id,user,seq,time_ms,text,context FROM profile_corpus_messages ORDER BY id"),
+                "context": rows("SELECT id,user,seq,time_ms,side,speaker,text,truncated FROM profile_corpus_context ORDER BY id"),
+                "replies": rows("SELECT id,user,seq,payload FROM profile_corpus_reply_rows ORDER BY id"),
+                "proofs": rows("SELECT user,msg_id,hash,seq,relevant FROM profile_corpus_proofs ORDER BY user,msg_id"),
+                "chats": rows("SELECT user,after_seq,carry,messages_read,excluded,own_count,context_count,"
+                              "auto_reply_revision FROM profile_corpus_conversations ORDER BY user"),
+                "counts": corpus.counts()}
+
+    def fresh_snapshot(self, core):
+        """The same Core read from scratch into a new corpus."""
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder), "synthetic-account")
+            try:
+                corpus = ProfileCorpus(store)
+                Reader(copy.deepcopy(core), "synthetic-account", corpus, Context(), lambda _: None).run()
+                return self.snapshot(corpus)
+            finally:
+                store.close()
+
+    def long_chat(self, size):
+        return [message(seq, f"本人第{seq}句" if seq % 3 else f"对方第{seq}句", "self" if seq % 3 else "other")
+                for seq in range(1, size + 1)]
+
+    def test_new_receipt_reads_only_around_the_ai_message_and_equals_a_full_read(self):
+        core = ListingReceiptCore({"a": self.long_chat(80), "g@chatroom": self.long_chat(40), "b": [message(1, "乙")]})
+        core.directory_latest = True
+        core.page_size = 500
+        self.reader(core).run()
+        core.source_revision = "source-revision-2"
+        for user, seq in (("a", 40), ("a", 47), ("a", 79), ("g@chatroom", 5)):
+            core.mark(user, seq)
+        core.pages.clear()
+        core.prepared.clear()
+        self.reader(core).run()
+        self.assertEqual(core.rebuilds, [])
+        self.assertEqual(sorted(core.listed), ["a", "g@chatroom"])
+        self.assertEqual(sorted(core.pages), [("a", 27), ("a", 66), ("g@chatroom", 0)])
+        self.assertEqual(self.snapshot(self.corpus), self.fresh_snapshot(core))
+        texts = {(row["user"], row["text"]) for row in self.corpus.iter_messages(limit=1000)}
+        for user, text in (("a", "本人第40句"), ("a", "本人第47句"), ("a", "本人第79句"), ("g@chatroom", "本人第5句")):
+            self.assertNotIn((user, text), texts)
+        self.assertIn(("a", "本人第41句"), texts)
+        core.pages.clear()
+        core.listed.clear()
+        self.reader(core).run()
+        self.assertEqual((core.pages, core.listed), ([], []), "the same receipts read nothing again")
+
+    def test_receipt_patch_then_new_messages_continue_the_corrected_context(self):
+        core = ListingReceiptCore({"a": self.long_chat(30)})
+        core.page_size = 500
+        self.reader(core).run()
+        core.mark("a", 29)
+        core.originals["a"] += [message(31, "后来对方说", "other"), message(32, "后来本人说")]
+        core.source_revision = "source-revision-2"
+        core.pages.clear()
+        self.reader(core).run()
+        self.assertEqual(core.pages, [("a", 16), ("a", 30)])
+        self.assertEqual(self.snapshot(self.corpus), self.fresh_snapshot(core))
+
+    def test_receipt_for_a_message_not_in_the_corpus_only_records_the_revision(self):
+        core = ListingReceiptCore({"a": [message(1, "本人"), message(2, "[图片]", kind="image")]})
+        self.reader(core).run()
+        core.mark("a", 2)
+        core.source_revision = "source-revision-2"
+        core.pages.clear()
+        self.reader(core).run()
+        self.assertEqual((core.pages, core.rebuilds), ([], []))
+        self.assertEqual(self.corpus.rows("SELECT auto_reply_revision r FROM profile_corpus_conversations")[0]["r"], 1)
+
+    def test_interrupted_receipt_patch_is_finished_by_the_next_run(self):
+        core = ListingReceiptCore({"a": self.long_chat(80)})
+        core.page_size = 500
+        self.reader(core).run()
+        core.mark("a", 20)
+        core.mark("a", 70)
+        core.source_revision = "source-revision-2"
+        original = core.history_messages
+
+        def interrupted(account, user, after=0, limit=500):
+            if after > 50:
+                raise RuntimeError("PRIVATE_SOURCE_ERROR")
+            return original(account, user, after, limit)
+
+        core.history_messages = interrupted
+        counts = self.reader(core).run()
+        self.assertEqual(counts["failedConversations"], 1)
+        self.assertEqual(self.corpus.rows("SELECT auto_reply_revision r FROM profile_corpus_conversations")[0]["r"], 0,
+                         "the receipts are not recorded until every marked message is dropped")
+        core.history_messages = original
+        core.pages.clear()
+        self.reader(core).run()
+        self.assertEqual(core.pages, [("a", 57)], "the window already patched is not read again")
+        self.assertEqual(self.snapshot(self.corpus), self.fresh_snapshot(core))
+
+    def test_corpus_version_change_restages_without_a_core_rebuild(self):
+        core = AuditedCore({"friend": [message(1, "旧的本人消息"), message(2, "对方", "other")]})
+        self.reader(core).run()
+        with self.store.lock, self.store.db:
+            self.corpus._meta("version", CORPUS_VERSION - 1)
+        core.pages.clear()
+        self.corpus = ProfileCorpus(self.store)
+        self.reader(core).run(resume=True)
+        self.assertEqual(core.rebuilds, [])
+        self.assertEqual(core.pages, [("friend", 0)], "the plugin restages the chat from Core's projection")
+        self.assertEqual(self.corpus.rows("SELECT refresh_required r FROM profile_corpus_conversations")[0]["r"], 0)
+
+    def test_corpus_version_change_still_rebuilds_a_chat_whose_source_changed(self):
+        core = AuditedCore({"friend": [message(1, "旧观点"), message(2, "对方", "other")]})
+        self.reader(core).run()
+        core.originals["friend"][0]["text"] = "新观点"
+        core.source_revision = "source-revision-2"
+        with self.store.lock, self.store.db:
+            self.corpus._meta("version", CORPUS_VERSION - 1)
+        self.corpus = ProfileCorpus(self.store)
+        self.reader(core).run(resume=True)
+        self.assertEqual(core.rebuilds, ["friend"])
+        self.assertEqual([row["text"] for row in self.corpus.iter_messages()], ["新观点"])
+
+    def test_source_refresh_verifies_first_and_rebuilds_only_on_a_difference(self):
+        core = AuditedCore({"a": [message(1, "甲"), message(2, "对方", "other")], "b": [message(1, "乙")]})
+        self.reader(core).run()
+        core.originals["b"][0]["text"] = "乙已修改"
+        with self.corpus.lock, self.corpus.db:
+            self.corpus.db.execute("UPDATE profile_corpus_conversations SET refresh_required=1,state='pending'")
+            self.corpus._meta("roundOpen", True)
+        core.verifications.clear()
+        self.reader(core).run(resume=True)
+        self.assertEqual({group["user"] for group in core.verifications}, {"a", "b"},
+                         "the source is checked even though its revision did not change")
+        self.assertEqual(core.rebuilds, ["b"])
+        self.assertEqual(sorted(row["text"] for row in self.corpus.iter_messages()), ["乙已修改", "甲"])
+
+    def test_corpus_from_before_receipts_rereads_only_chats_that_have_them(self):
+        core = ReceiptCore({"a": [message(1, "本人"), message(2, "代发")], "b": [message(1, "乙")]})
+        core.directory_latest = True
+        core.receipts = {"a": 0, "b": 0}
+        self.reader(core).run()
+        with self.corpus.lock, self.corpus.db:
+            self.corpus.db.execute("UPDATE profile_corpus_conversations SET auto_reply_revision=NULL")
+        core.pages.clear()
+        core.prepared.clear()
+        self.reader(core).run()
+        self.assertEqual(core.prepared, [], "NULL means no receipts yet")
+        core.mark("a", 2)
+        with self.corpus.lock, self.corpus.db:
+            self.corpus.db.execute("UPDATE profile_corpus_conversations SET auto_reply_revision=NULL")
+        self.reader(core).run()
+        self.assertEqual(core.prepared, ["a"])
+        self.assertEqual(sorted(row["text"] for row in self.corpus.iter_messages()), ["乙", "本人"])
+
     def test_unchanged_chats_are_confirmed_in_batches_without_per_chat_audits(self):
         live = {f"chat-{index:03d}": [message(1, f"本人{index}")] for index in range(4)}
         core = self.directory_core(live)
@@ -977,7 +1226,6 @@ class ProfileCorpusTests(unittest.TestCase):
         self.assertEqual(core.rebuilds, ["a"])
 
     def test_changed_read_prefix_is_not_skipped_even_when_the_newest_row_is_the_same(self):
-        # Only the per-chat prefix audit sees this; batched skipping leaves it for the chat's next change.
         core = self.directory_core({"a": [message(1, "甲"), message(2, "回应", "other")]})
         core.history_status_many = None
         core.originals["a"][0]["id"] = "replaced-message"
@@ -989,7 +1237,6 @@ class ProfileCorpusTests(unittest.TestCase):
         self.assertEqual((batched.rebuilds, batched.prepared), ([], []))
 
     def test_skipped_chat_keeps_saved_text_after_an_in_place_edit(self):
-        # Accepted trade-off: an in-place edit behind an unchanged prefix waits for the chat's next change.
         core = self.directory_core({"a": [message(1, "旧观点")]})
         core.originals["a"][0]["text"] = "新观点"
         self.reader(core).run()
@@ -1090,7 +1337,6 @@ class ProfileCorpusTests(unittest.TestCase):
         self.assertIn("甲新增", [row["text"] for row in self.corpus.iter_messages()])
 
     def test_rerun_after_restart_keeps_finished_chats_despite_a_new_global_source_revision(self):
-        # The source revision covers all shards and the source process; a restart changes it for every chat.
         core = AuditedCore({"a": [message(1, "甲")], "b": [message(1, "乙")], "c": [message(1, "丙")]})
         self.reader(core).run()
         core.source_revision = "source-revision-2"
@@ -1290,7 +1536,6 @@ class ProfileCorpusTests(unittest.TestCase):
         finally:
             self.store.db.set_trace_callback(None)
         lookups = [query for query in queries if "SELECT value FROM profile_corpus_meta WHERE key='syncRound'" in query]
-        # begin() reads the previous round once, then each persisted page reads it once.
         self.assertEqual(len(lookups), 1 + len(core.pages))
         self.assertEqual(self.corpus.rows("SELECT DISTINCT verified_round FROM profile_corpus_proofs"), [{"verified_round": 1}])
 

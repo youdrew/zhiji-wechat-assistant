@@ -92,6 +92,21 @@ if (!["dark", "light"].includes(settingsState.settings.theme)) settingsState.set
 if (!["0.9", "1.0", "1.1", "1.25", "1.5"].includes(settingsState.settings.zoom)) settingsState.settings.zoom = "1.0";
 if (!["tray", "quit"].includes(settingsState.settings.closeAction)) settingsState.settings.closeAction = "tray";
 const save = () => localStorage.setItem("real-ui-settings-1", JSON.stringify(settingsState.settings));
+// Keep a resolved theme for secondary windows and plugins that read this storage key.
+const systemColorScheme = window.matchMedia?.("(prefers-color-scheme: dark)");
+function refreshSystemTheme() {
+  if (settingsState.settings.followSystem !== true || !systemColorScheme) return;
+  const resolved = systemColorScheme.matches ? "dark" : "light";
+  if (settingsState.settings.theme === resolved) return;
+  settingsState.settings.theme = resolved;
+  save();
+}
+refreshSystemTheme();
+systemColorScheme?.addEventListener?.("change", () => {
+  if (settingsState.settings.followSystem !== true) return;
+  refreshSystemTheme();
+  applySettings();
+});
 chatState.sessions = new Map();
 chatState.selectedConversations = new Set();
 chatState.selectionLoadedAccount = null;
@@ -458,10 +473,13 @@ function renderSessions() {
   const query = byId("searchInput").value.trim().toLowerCase();
   const existing = new Map([...container.children].filter(node => node.classList.contains("session-item")).map(node => [node.dataset.id, node]));
   let visible = 0;
+  window.ConversationGroups?.refresh();
   const ordered = window.ConversationMenu?.sortSessions([...chatState.sessions.values()]) || chatState.sessions.values();
   for (const session of ordered) {
     if (!chatState.selectedConversations.has(session.username)) continue;
     if (!`${session.name || ""} ${session.preview || ""}`.toLowerCase().includes(query)) continue;
+    const unanswered = !session.isGroup && session.lastMessageFromSelf === false && session.time > 0;
+    if (window.ConversationGroups?.matches(session.username, unanswered) === false) continue;
     let item = existing.get(session.username);
     if (!item) {
       item = element("div", "session-item");
@@ -994,7 +1012,8 @@ async function deleteConversation(user, account, epoch = chatState.conversationS
     } catch { followSaveFailed = true; }
     renderSessions();
     if (chatState.currentUser === user) {
-      const ordered = window.ConversationMenu?.sortSessions([...chatState.sessions.values()]) || [...chatState.sessions.values()];
+      window.ConversationGroups?.refresh();
+  const ordered = window.ConversationMenu?.sortSessions([...chatState.sessions.values()]) || [...chatState.sessions.values()];
       const next = ordered.find(session => chatState.selectedConversations.has(session.username));
       if (next) switchSession(next.username); else clearUnselectedConversation();
     }
@@ -1355,6 +1374,11 @@ function messageNode(message) {
   const session = chatState.sessions.get(chatState.currentUser);
   const item = element("div", `msg-item ${message.side === "self" ? "outgoing" : "incoming"}`);
   item.dataset.messageId = String(message.id);
+  if (message.notice) {
+    item.classList.add("msg-notice-item");
+    item.appendChild(element("span", "msg-notice", window.MessageLinks?.noticeText(message.text) || message.text));
+    return item;
+  }
   const avatarColumn = element("div", "msg-avatar-column");
   avatarColumn.appendChild(message.side === "self" ? avatar(chatState.self?.avatar, "msg-avatar", chatState.self?.avatarCandidates, chatState.self?.name || "我") : avatar(message.senderAvatar || (session?.isGroup ? null : session?.avatar), "msg-avatar", message.senderAvatarCandidates || (session?.isGroup ? [] : session?.avatarCandidates), message.senderName || session?.name || message.senderId, session?.isGroup && !message.senderId));
   item.appendChild(avatarColumn);
@@ -1373,6 +1397,7 @@ function messageNode(message) {
   return item;
 }
 function renderMessages(next, restoreScroll = null, historyAnchor = null) {
+  if (!restoreScroll && !historyAnchor && !chatState.messages.length) window.MessageLinks?.closeRecord?.();
   const container = byId("chatMessages");
   const previousMessages = chatState.messages;
   const oldIds = chatState.messages.map(message => String(message.id));
@@ -1949,7 +1974,7 @@ function applySettings() {
   window.ComposerResize?.refresh();
   window.desktopHost?.setTheme?.(settingsState.settings.theme);
   window.ExternalImportHost?.theme(settingsState.settings.theme);
-  byId("selectThemeMode").value = settingsState.settings.theme;
+  byId("selectThemeMode").value = settingsState.settings.followSystem === true ? "system" : settingsState.settings.theme;
   byId("selectZoomLevel").value = settingsState.settings.zoom;
   // Only the Windows shell keeps a tray icon; the Mac preview always quits.
   const closeAction = window.desktopHost?.platform === "win32" && typeof window.desktopHost.setCloseAction === "function";
@@ -3107,7 +3132,16 @@ window.addEventListener("pagehide", () => { window.ChatComposer.dispose(); compo
 byId("navChat").addEventListener("click", () => switchView("chat"));
 window.desktopHost?.onFriendLocate?.(target => { void locateFromFriend(target); });
 window.desktopHost?.onHistoryLocate?.(target => { void locateFromFriend(target); });
-for (const [id, key] of [["selectThemeMode", "theme"], ["selectZoomLevel", "zoom"], ["selectCloseAction", "closeAction"]]) byId(id).addEventListener("change", event => { settingsState.settings[key] = event.target.value; save(); applySettings(); });
+byId("selectThemeMode").addEventListener("change", event => {
+  const value = event.target.value;
+  if (!["light", "dark", "system"].includes(value)) return;
+  settingsState.settings.followSystem = value === "system";
+  if (value === "system") refreshSystemTheme();
+  else settingsState.settings.theme = value;
+  save();
+  applySettings();
+});
+for (const [id, key] of [["selectZoomLevel", "zoom"], ["selectCloseAction", "closeAction"]]) byId(id).addEventListener("change", event => { settingsState.settings[key] = event.target.value; save(); applySettings(); });
 for (const id of ["selectApiProtocol", "inputApiBaseUrl"])
   byId(id).addEventListener(id === "selectApiProtocol" ? "change" : "input", apiConnectionChanged);
 byId("selectApiProtocol").addEventListener("change", syncModelDetailFields);
@@ -3555,6 +3589,7 @@ byId("startupRetry").addEventListener("click", retryStartup);
 byId("databaseLoadingRetry").addEventListener("click", () => { void loadSessions(); });
 byId("startupContinue").addEventListener("click", () => { if (startupActive && accountUnavailable) completeStartup(); });
 const updateValidationMode = window.desktopHost?.updateValidationMode === true;
+window.ConversationGroups?.init({ state: chatState, byId, renderSessions, setStatus: notifyStatus });
 window.ConversationMenu?.init({ state: chatState, byId, renderSessions, deleteConversation, setStatus: notifyStatus,
   openChatWindow: canOpenChatWindow() ? openChatWindow : null });
 window.MessageMenu?.init({ state: chatState, byId, toast });
@@ -3689,7 +3724,11 @@ window.addEventListener("storage", event => {
   if (event.key !== "real-ui-settings-1") return;
   try {
     const next = JSON.parse(event.newValue || "{}");
-    if (["light", "dark"].includes(next.theme)) settingsState.settings.theme = next.theme;
+    if (["light", "dark"].includes(next.theme)) {
+      settingsState.settings.theme = next.theme;
+      if (next.followSystem === true) settingsState.settings.followSystem = true;
+      else delete settingsState.settings.followSystem;
+    }
     if (["0.9", "1.0", "1.1", "1.25", "1.5"].includes(next.zoom)) settingsState.settings.zoom = next.zoom;
     applySettings();
   } catch { }

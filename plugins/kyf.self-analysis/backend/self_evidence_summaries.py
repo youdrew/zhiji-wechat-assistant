@@ -1,7 +1,6 @@
 """Independent, cached summaries of the reviewed shared evidence snapshot.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +11,7 @@ from self_contracts import SelfError, now_ms
 from self_draft import VERSION as DRAFT_VERSION, RULES as PROFILE_RULES, depth
 from self_model import Job, format_amend, json_object
 from self_profile_analysis import digest, encoded
-from self_persona import (PersonaStore, DIMENSIONS, CONFIDENCE, ATTACHMENT_TYPES,
+from self_persona import (PersonaStore, DIMENSIONS, CONFIDENCE, ATTACHMENT_TYPES, TYPE_KEYS, dominant_type, type_counts,
                           SYNTH, AUDIT, parse_audit_verdict, evidence_record, self_report,
                           sweep_self_reports, _public, _range, _excerpt, SUMMARY_REFERENCES)
 from self_samples import normalize
@@ -20,10 +19,7 @@ from self_tag_store import RELATION_ORDER
 from self_tags import MERGE, parse_merge
 import self_values
 
-VERSION = 1
-# Synthesis reads a bounded sample, spread over the whole history; positions and
-# totals still count every proof. Without it a large account needs hundreds of
-# sequential merge calls per output.
+VERSION = 3
 SYNTH_ROWS, PROFILE_ROWS, SUMMARY_WORKERS = 120, 600, 4
 MODEL_FIELDS = ("id", "model", "modelId", "version", "contextTokens", "fingerprint", "actualModel", "backendId", "routeRevision")
 PROFILE_MERGE = """
@@ -41,18 +37,9 @@ existing可能为空：为空时也必须根据notes写出完整资料，两个�
 兴趣只写有充分依据的真实偏好；弱线索可以省略或保留自然限定，不能改成喜好。保留否定和实质不确定性。
 去掉内部类型标签、原消息id/编号和处理术语。只输出background/style两个字符串，都不允许为空。
 """
-# A note is two fields of at most 900 characters (about 2700 tokens); the final
-# profile pass is two fields of 4000 characters (about 12000 tokens). The old fixed
-# 4096 cap could never hold the second one.
 NOTE_OUTPUT_TOKENS = 4096
 FINAL_OUTPUT_TOKENS = 16384
-# A reply cut at the provider's cap earns one more try and an amend that asks for
-# a shorter answer. The evidence stage halves its batch instead, so it keeps the
-# narrower set.
 REFOCUS = ("invalid-output", "empty-response", "output-truncated")
-# A leaf merge compresses its evidence into one short note. Fifteen kilobytes into
-# nine hundred characters is a ratio no model keeps to, so the profile tree leaves
-# smaller inputs than the shared room allows.
 PROFILE_LEAF_ROOM = 6000
 
 
@@ -108,7 +95,6 @@ def _profile_sample(rows, limit=PROFILE_ROWS):
 
 class _Summary(Job):
     task_kind, needs_samples = "background", False
-    # The input a leaf may compress; None keeps the shared room.
     leaf_room = None
 
     def __init__(self, plugin, store, account, corpus, evidence, selected_depth):
@@ -141,11 +127,8 @@ class _Summary(Job):
         service = self.plugin.models.service()
         tokens = service.get("contextTokens", 32768)
         tokens = tokens if type(tokens) is int and tokens >= 4096 else 32768
-        # The room keeps the reserve the old fixed cap assumed, so a larger output
-        # cap does not move it and the summary cache stays valid.
         reserved = min(4096, max(512, tokens // 5))
         self.room = max(1800, min(16000, int((tokens - reserved - 1600) * .7)))
-        # Both caps follow the model's real budget; the final pass needs its own.
         self.output_tokens = max(512, min(NOTE_OUTPUT_TOKENS, tokens - self.room - 1600))
         self.final_output_tokens = max(self.output_tokens,
                                        min(FINAL_OUTPUT_TOKENS, tokens - self.room - 1600))
@@ -175,23 +158,11 @@ class _Summary(Job):
         if cached is not None:
             if gate is not None:
                 try:
-                    # A cache entry is trusted only while it still passes the parser
-                    # a fresh reply must pass: notes stored before the length limits
-                    # were enforced (an over-long merge that once bypassed them)
-                    # raise here and are regenerated instead of being fed back as a
-                    # payload that inflates every parent above them. Valid entries
-                    # keep their key unchanged, and the evidence cache is a different
-                    # table that this never touches.
                     result = gate(encoded(cached))
                 except Exception:
                     result = None
             elif salvage is not None:
                 try:
-                    # The salvage doubles as the cache gate: a stale or poisoned
-                    # entry (an old deflection that once passed weaker checks)
-                    # raises and is regenerated, a passing one is kept verbatim -
-                    # rewriting it here would drift the parent payloads and
-                    # cascade cache misses up the whole tree.
                     salvage(encoded(cached))
                     result = json.loads(encoded(cached))
                 except Exception:
@@ -276,11 +247,9 @@ class ProfileSummary(_Summary):
                                 "输出JSON必须包含字符串字段background与style")
         short = [key for key in ("background", "style") if len(value[key].strip()) < 4]
         if short:
-            # A lazy final pass copied the empty existing profile verbatim (live GLM).
             raise SelfError("invalid-output", "资料汇总内容无法使用",
                             "、".join(key + "至少4字" for key in short) + "，必须根据notes整理出完整内容")
         if value["background"].strip() == value["style"].strip():
-            # A deflection put the same disclaimer in both fields instead of merging.
             raise SelfError("invalid-output", "资料汇总内容无法使用",
                             "background与style内容相同，必须分别归纳身份生活与表达风格")
         over = {key: len(value[key]) for key in ("background", "style") if len(value[key]) > limit}
@@ -291,11 +260,7 @@ class ProfileSummary(_Summary):
         return {key: value[key].strip() for key in ("background", "style")}
 
     def _accept(self, text):
-        """Last resort for a merge node: an over-long note is only an input downstream,
-        so after the retries are exhausted it is kept as written instead of failing
-        the stage (live GLM merged two 900字 notes into 1373字 and would not compress).
-        The note still obeys the tree's own limit: a note that outgrows it would
-        inflate every parent above it."""
+        """Last resort for a merge node: an over-long note is only an input downstream,"""
         value = json_object(text)
         for key in ("background", "style"):
             if not isinstance(value.get(key), str):
@@ -332,9 +297,6 @@ class ProfileSummary(_Summary):
                              "part": item.get("part", 1), "parts": item.get("parts", 1),
                              "truncated": bool(item["context"].get("truncated") or item["context"].get("timeUnknown"))})
         if not rows:
-            # No reviewed profile proof at all: the stage may keep the user's own
-            # saved text, but it must not complete done with blank fields (the
-            # final pass and its salvage already refuse to publish blanks).
             result = {key: self.profile.get(key, "") for key in ("background", "style")}
             if not any(result.values()):
                 raise SelfError("no-profile-evidence", "已完成文字分析，但暂无足够依据生成本人资料，可以先补充自述")
@@ -343,19 +305,12 @@ class ProfileSummary(_Summary):
         system = PROFILE_MERGE + f"\n每个字段最多{self.note_chars}字。"
         rows = _profile_sample(rows)
         def merge(payload):
-            # The parser is the cache gate: a stored note over note_chars is a
-            # leftover from before the limit was enforced and is regenerated.
             return self._call(context, system, payload, "profile-draft-merge", self._parse,
                               lambda text: self._merge_salvage(text, payload), gate=self._parse)
         note = self._tree(context, rows, merge)
         self._progress("writing", 0, 1, "批")
         def final_salvage(text):
-            """A spent final pass keeps only what the model wrote itself.
-
-            The merged note is never published as the profile: a note can be a
-            salvage that joined several summaries side by side, and such a join
-            carries message ids and internal labels. A final pass that cannot
-            write the profile fails the stage instead of filling it with notes."""
+            """A spent final pass keeps only what the model wrote itself."""
             try:
                 value = json_object(text)
             except Exception:
@@ -384,8 +339,6 @@ class TagSummary(_Summary):
         super().__init__(plugin, store, account, corpus, evidence, selected_depth)
 
     def _import(self, context):
-        # Temporary tables keep preparation bounded and invisible to readers.
-        # Only the final projection replacement holds the writer transaction.
         prefix = "evidence_tag_" + self.id
         messages, conversations, mentions = [prefix + suffix for suffix in ("_messages", "_conversations", "_mentions")]
         tables = (messages, conversations, mentions)
@@ -435,8 +388,6 @@ class TagSummary(_Summary):
 
         try:
             current = None
-            # EvidenceStore orders active positions: every message's parts are
-            # adjacent, in increasing part order. Never materialize all bodies.
             for record in self.evidence.records():
                 self._check(context)
                 item = record["item"]
@@ -481,8 +432,6 @@ class TagSummary(_Summary):
                   if len(rows) >= 2 and any(not row["edited"] for row in rows)]
         self._progress("merging", 0, len(groups), "批", level=0)
         def merge_group(group):
-            # Manual confirmations are preserved as sources, even if a cached
-            # model answer predates the user's edit. TagStore rechecks at commit.
             category, relation, rows = group
             self._budget()
 
@@ -496,12 +445,9 @@ class TagSummary(_Summary):
                 self._check(context)
                 for into, sources in parsed:
                     self.tags.merge(into, sources)
-                # Cache the normalized parser result, not model prose.
                 return {"merge": []}
             self._tree(context, rows, merge)
 
-        # Groups never share a tag (merges stay within one category and relation),
-        # so they run side by side; TagStore.merge commits under its own lock.
         try:
             with ThreadPoolExecutor(SUMMARY_WORKERS) as pool:
                 for index, _ in enumerate(pool.map(merge_group, groups), 1):
@@ -515,12 +461,7 @@ class TagSummary(_Summary):
 
 
 class PersonaSummary(_Summary):
-    """性格 (and, through ValuesSummary, the 三观 text items) concluded from the shared evidence.
-
-    Modified 2026-10-25: 性格 evidence leans to one end of a catalog dimension (``leaning``);
-    support and counter are picked from the same leaning proofs, the chart position is counted
-    from all of them, and MBTI, attachment type and political placement are self-reports only.
-    """
+    """性格 (and, through ValuesSummary, the 三观 text items) concluded from the shared evidence."""
     title, kind, fallback = "汇总本人性格", "self-persona", "性格汇总未完成，请继续重试"
     domain, store_class, dimensions, synth, audit = "persona", PersonaStore, DIMENSIONS, SYNTH, AUDIT
     report = staticmethod(self_report)
@@ -533,13 +474,8 @@ class PersonaSummary(_Summary):
 
     def _cache_key(self, system, payload):
         key = super()._cache_key(system, payload)
-        # Old persona notes may have silently lost valid opposite-leaning refs
-        # during salvage. They and their audits must be regenerated; the shared
-        # evidence and all non-leaning/profile/tag summary keys remain intact.
         if self.leaning:
             key = _hash(["persona-counter-kind-v1", key])
-        # Earlier audits cached malformed/overlong replies as accepted:false.
-        # Re-evaluate only audits, retaining every valid synthesis cache key.
         return _hash(["audit-verdict-format-v1", key]) if system == self.audit else key
 
     def _note(self, context, key, payload, sources):
@@ -570,15 +506,11 @@ class PersonaSummary(_Summary):
                                         f"{field}必须是编号数组且最多{SUMMARY_REFERENCES}个")
                 elif self.leaning and any(not proven(identifier) for identifier in ids):
                     if final:
-                        # A salvaged note keeps only the citations it can prove.
                         ids = [identifier for identifier in ids if proven(identifier)]
                     else:
-                        # Leaning domains count position only from kind=support rows.
                         raise SelfError("invalid-output", "性格汇总引用无法核对",
                                         f"{field}只能引用输入中kind=support的证据编号")
                 elif not self.leaning:
-                    # Extraction never produces counter rows, so a role-mismatched
-                    # citation is dropped instead of failing the whole synthesis.
                     ids = [identifier for identifier in ids if proven(identifier)]
                 value[field] = list(dict.fromkeys(ids))
             return {name: value[name] for name in ("text", "scope", "confidence", "support", "counter")}
@@ -592,8 +524,9 @@ class PersonaSummary(_Summary):
         support, counter = [row for row in items if row["kind"] == "support"], [row for row in items if row["kind"] == "counter"]
         if len({row["id"] for row in support}) < 2:
             return None
-        counts = {"low": 0, "high": 0, "mixed": 0}
-        if self.leaning:
+        typed = key in TYPE_KEYS
+        counts = type_counts(key, support) if typed else {"low": 0, "high": 0, "mixed": 0}
+        if self.leaning and not typed:
             for row in support:
                 counts[catalog.lean(key, row["value"])] += 1
         sources = {row["eid"]: row for row in support + counter}
@@ -604,16 +537,11 @@ class PersonaSummary(_Summary):
         selected = [sources[identifier] for identifier in note["support"]]
         if not note["text"] or note["confidence"] == "无法判断" or len({row["id"] for row in selected}) < 2:
             return None
-        if self.leaning:
-            # Counter evidence is what leans to the other end of the counted position.
+        if self.leaning and not typed:
             position = catalog.position(counts)
             opposite = "low" if position > 0 else "high" if position < 0 else None
             counter = [row for row in support if catalog.lean(key, row["value"]) == opposite]
             support = [row for row in support if row not in counter]
-        # AUDIT verifies the draft's assertions against its cited rows. The full
-        # opposite-side collection remains in counts and published proof pages;
-        # including it here can exceed the budget even with all context removed.
-        # A draft's counter citation need not oppose the all-history position.
         cited = list(dict.fromkeys(note["support"] + note["counter"]))
         audit_rows = [sources[identifier] for identifier in cited] if self.leaning else selected + counter
         audit_sources = [{**_public(row), "eid": row["eid"]} for row in audit_rows]
@@ -653,10 +581,19 @@ class PersonaSummary(_Summary):
             if self.leaning:
                 value["cited"] = (row.get("id"), row.get("quote"), row.get("reason")) in cited_quotes
             return value
+        typed_result = {}
+        displayed = selected
+        if typed:
+            dominant = dominant_type(support)
+            counter = [row for row in support if dominant and row["value"] != dominant["type"]]
+            support = [row for row in support if row not in counter]
+            displayed = [row for row in selected if not dominant or row["value"] == dominant["type"]]
+            typed_result = {"position": None, "counts": {}, "types": counts, "dominant": dominant}
         return {"text": note["text"], "confidence": confidence,
                 "scope": note["scope"] or "仅限这些聊天可见的关系与时期，属于推测", **_range(selected),
-                **({"position": catalog.position(counts), "counts": counts, "citedEvidenceIds": cited} if self.leaning else {}),
-                "evidence": [display(row) for row in selected[:12]], "counter": [display(row) for row in counter[:12]],
+                **typed_result,
+                **({"position": catalog.position(counts), "counts": counts, "citedEvidenceIds": cited} if self.leaning and not typed else {}),
+                "evidence": [display(row) for row in displayed[:12]], "counter": [display(row) for row in counter[:12]],
                 "evidenceTotal": len(support), "counterTotal": len(counter), "limitedContext": limited}
 
     def work(self, context):
@@ -670,8 +607,6 @@ class PersonaSummary(_Summary):
             identity_fields = {key: item.get(key) for key in ("id", "user", "time", "part", "parts", "context")}
             items.extend(evidence_record(proof, item, _hash(identity_fields)) for proof in record.get(self.domain, []))
         if self.sweep_reports and hasattr(self.corpus, "iter_messages_like"):
-            # Sampled extraction loses short casual self-reports; the exact sweep
-            # restores them. Already-captured (message, value) pairs are not duplicated.
             known = {(item["id"], item["value"]) for item in items if item["key"] == "mbti"}
             items.extend(item for item in sweep_self_reports(self.corpus)
                          if (item["id"], item["value"]) not in known)
@@ -681,7 +616,6 @@ class PersonaSummary(_Summary):
             proofs = [item for item in items if item["key"] == key]
             return key, (None if self.leaning else self.report(proofs), self._infer(context, key, proofs))
 
-        # Dimensions are independent; their calls share the model's parallel slots.
         self._progress("merging", 0, len(self.dimensions), "批", level=0)
         try:
             with ThreadPoolExecutor(SUMMARY_WORKERS) as pool:
@@ -691,8 +625,6 @@ class PersonaSummary(_Summary):
         finally:
             self.close_models()
         self._check(context)
-        # A dimension that still has support evidence but no fresh conclusion keeps
-        # its stored inference; one whose evidence is gone entirely does not.
         basis = {item["key"] for item in items if item["kind"] == "support"}
         self.persona.publish(identity, result, self.coverage, basis, evidence=items)
         return self._finish(context, self.persona.view())

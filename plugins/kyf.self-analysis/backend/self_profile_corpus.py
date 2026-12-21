@@ -1,23 +1,21 @@
 """Durable, unsampled own-message corpus for a full personal-profile analysis.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-
-This corpus is independent of reply examples and tags. Core owns source access;
-only its account-scoped history API and its saved external-chat records are read.
-Private text stays in the local DB.
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import math
 import time
 from collections import Counter
 
 from kyf_plugin import Cancelled
+from kyf_plugin.voice_habits import voice_label
 from self_contracts import PAGE_SIZE, SelfError
 from self_model import retry_unavailable
 
-PREPARE_TIMEOUT = 180  # Maximum time without an advancing source read position.
-CORPUS_VERSION = 4
+PREPARE_TIMEOUT = 180
+CORPUS_VERSION = 5
 COUNTS_VERSION = 1
+REFRESH_SOURCE = 1
+REFRESH_LOCAL = 2
 CONTEXT_ROWS = 12
 FOLLOWUP_ROWS = 6
 CONTEXT_CHARS = 600
@@ -25,13 +23,8 @@ SPEAKER_PART_CHARS = 100
 CONTEXT_WINDOW_MINUTES = 60
 CONTEXT_WINDOW_MS = CONTEXT_WINDOW_MINUTES * 60 * 1000
 SOURCE_ERRORS = {"account-changed", "account-unavailable", "source-changed", "core-unavailable"}
-# A complete sync this recent is reused: a retry reads only the chats that new
-# messages reopened instead of auditing every chat again (35 min on 3479 chats).
 FRESH_SYNC_MS = 12 * 60 * 60 * 1000
-# Core's history/status-many bound. Unchanged chats are confirmed this many per
-# call instead of one prefix audit each, which was most of that 35 minutes.
 STATUS_BATCH = 500
-# Imported external chats join the corpus as one chat per source, keyed by this prefix.
 EXTERNAL_PREFIX = "external:"
 USER_TABLES = ("profile_corpus_messages", "profile_corpus_context", "profile_corpus_staging_messages",
                "profile_corpus_staging_context", "profile_corpus_proofs", "profile_corpus_staging_proofs",
@@ -76,6 +69,7 @@ CREATE INDEX IF NOT EXISTS profile_corpus_proof_order ON profile_corpus_proofs(u
 CREATE TABLE IF NOT EXISTS profile_corpus_staging_proofs(
  user TEXT NOT NULL,msg_id TEXT NOT NULL,hash TEXT NOT NULL,seq INTEGER NOT NULL,
  PRIMARY KEY(user,msg_id));
+CREATE TABLE IF NOT EXISTS profile_corpus_changes(user TEXT PRIMARY KEY,revision INTEGER NOT NULL);
 """
 
 
@@ -91,10 +85,22 @@ def _timestamp(value):
     return int(value) if type(value) in (int, float) and math.isfinite(value) and value >= 0 else 0
 
 
+def _receipts(value):
+    """Core's per-chat automatic-reply receipt revision (``autoReplyRevision``); unknown or none is 0."""
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _same_receipts(row, status):
+    """Whether no automatic-reply receipt was recorded for this chat since it was last read."""
+    return ("autoReplyRevision" not in status or
+            _receipts(row.get("auto_reply_revision")) == _receipts(status["autoReplyRevision"]))
+
+
 def _plain(row, account, user):
     """Keep all attributable typed text, including punctuation and one-character replies."""
-    text = row.get("text")
-    if (row.get("kind") != "text" or row.get("side") not in ("self", "other") or
+    voice = voice_label(row)
+    text = voice or row.get("text")
+    if (row.get("autoReply") is True or (row.get("kind") != "text" and voice is None) or row.get("side") not in ("self", "other") or
             not isinstance(text, str) or not text.strip()):
         return None
     raw = row.get("raw") or {}
@@ -116,8 +122,6 @@ def _plain(row, account, user):
     source = meta.get("source") or {}
     if not isinstance(source, dict) or source.get("kind") not in (None, "wechat"):
         return None
-    # Core already unwraps quoted replies into the current sender's title. Its
-    # quote metadata is context about someone else's message, never more prose.
     return text
 
 
@@ -180,13 +184,12 @@ class ProfileCorpus:
                            "own_count", "context_count", "external"):
                 if column not in columns:
                     self.db.execute(f"ALTER TABLE profile_corpus_conversations ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
-            # latest: the directory's newest source row, compared with prefix_ceiling (the
-            # highwater of the last complete read) to skip unchanged chats.
             for column in ("source_revision", "prefix_signature", "prefix_ceiling", "latest"):
                 if column not in columns:
                     self.db.execute(f"ALTER TABLE profile_corpus_conversations ADD COLUMN {column} TEXT")
+            if "auto_reply_revision" not in columns:
+                self.db.execute("ALTER TABLE profile_corpus_conversations ADD COLUMN auto_reply_revision INTEGER")
             if "latest" not in columns:
-                # An open round's directory predates this column; read it again.
                 self.restart_catalog()
             for table in ("profile_corpus_proofs", "profile_corpus_staging_proofs"):
                 if "relevant" not in {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}:
@@ -195,13 +198,14 @@ class ProfileCorpus:
                 if "verified_round" not in {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN verified_round INTEGER NOT NULL DEFAULT 0")
             self.db.execute("CREATE INDEX IF NOT EXISTS profile_corpus_relevant_proof ON profile_corpus_proofs(user,relevant,seq)")
+            if self.meta("wholeRevision") is None:
+                self._meta("wholeRevision", self.meta("revision", 0))
             if counts_added or self.meta("countsVersion") != COUNTS_VERSION:
                 self._recount()
                 self._meta("countsVersion", COUNTS_VERSION)
             if self.meta("version") != CORPUS_VERSION:
-                # Older corpora may not have the full context needed by the current
-                # analysis. Refresh each chat without deleting its saved messages.
-                self.db.execute("UPDATE profile_corpus_conversations SET refresh_required=1,state='pending',ceiling=NULL")
+                self.db.execute("UPDATE profile_corpus_conversations SET refresh_required=CASE WHEN refresh_required=? "
+                                "THEN refresh_required ELSE ? END,state='pending',ceiling=NULL", (REFRESH_SOURCE, REFRESH_LOCAL))
                 self._meta("version", CORPUS_VERSION)
                 self.restart_catalog()
 
@@ -216,8 +220,23 @@ class ProfileCorpus:
     def _meta(self, key, value):
         self.db.execute("INSERT OR REPLACE INTO profile_corpus_meta VALUES(?,?)", (key, json.dumps(value)))
 
-    def _changed(self):
-        self._meta("revision", self.meta("revision", 0) + 1)
+    def _changed(self, user=None):
+        """Move the corpus revision; record which chat changed, or that any may have."""
+        revision = self.meta("revision", 0) + 1
+        self._meta("revision", revision)
+        if user is None:
+            self._meta("wholeRevision", revision)
+        else:
+            self.db.execute("INSERT INTO profile_corpus_changes VALUES(?,?) ON CONFLICT(user) DO UPDATE "
+                            "SET revision=excluded.revision", (user, revision))
+
+    def changed_since(self, revision):
+        """The chats changed after ``revision``, or None when that cannot be told chat by chat."""
+        with self.lock:
+            whole = self.meta("wholeRevision", 0)
+            if type(revision) is not int or revision < whole or revision > self.meta("revision", 0):
+                return None
+            return {row["user"] for row in self.rows("SELECT user FROM profile_corpus_changes WHERE revision>?", (revision,))}
 
     def _recount(self, user=None):
         """One indexed recount on migration or after a whole chat is replaced."""
@@ -240,8 +259,6 @@ class ProfileCorpus:
             self._meta("syncRound", self.meta("syncRound", 0) + 1)
             self._meta("roundOpen", True)
             self._meta("roundClosedAt", None)
-            # A user may start a new run after interrupting a staged replacement.
-            # Keep the committed chat; restart only its unfinished staging area.
             self.db.execute("DELETE FROM profile_corpus_staging_messages")
             self.db.execute("DELETE FROM profile_corpus_staging_context")
             self.db.execute("DELETE FROM profile_corpus_staging_reply_rows")
@@ -269,8 +286,10 @@ class ProfileCorpus:
                 self.db.execute(f"DELETE FROM {table}")
             self.db.execute("DELETE FROM profile_corpus_proofs")
             self.db.execute("DELETE FROM profile_corpus_staging_proofs")
+            self.db.execute("DELETE FROM profile_corpus_changes")
             self._meta("version", CORPUS_VERSION)
             self._meta("revision", revision)
+            self._meta("wholeRevision", revision)
             self._meta("countsVersion", COUNTS_VERSION)
 
     def counts(self):
@@ -307,20 +326,31 @@ class ProfileCorpus:
                          "WHERE m.rowid>? ORDER BY m.rowid LIMIT ?", (after_id, max(1, min(limit, 1000))))
         return self._hydrate(rows)
 
+    def message_users(self, after_id=0, limit=1000):
+        """Own message rowids and chats in corpus order, without the costly context."""
+        return self.rows("SELECT rowid,id,user FROM profile_corpus_messages WHERE rowid>? ORDER BY rowid LIMIT ?",
+                         (after_id, max(1, min(limit, 5000))))
+
+    def messages_by_rowid(self, rowids):
+        """Hydrated own messages for these rowids, in corpus order, like ``iter_messages``."""
+        rowids, result = list(rowids), []
+        for start in range(0, len(rowids), 400):
+            batch = rowids[start:start + 400]
+            marks = ",".join("?" for _ in batch)
+            result += self.rows("SELECT m.rowid,m.id,m.user,c.name,c.is_group,c.external,m.seq,m.time_ms,m.text,m.context "
+                                "FROM profile_corpus_messages m JOIN profile_corpus_conversations c ON c.user=m.user "
+                                f"WHERE m.rowid IN ({marks}) ORDER BY m.rowid", tuple(batch))
+        result.sort(key=lambda row: row["rowid"])
+        return self._hydrate(result)
+
     def messages_between(self, start_ms, end_ms):
-        """Own messages of one time range without their context: a questionnaire searches
-        a whole half-year but shows only a few lines, and those fetch theirs with ``around``."""
+        """Own messages of one time range without their context: a questionnaire searches"""
         return self.rows("SELECT m.id,m.user,c.name,m.time_ms,m.text FROM profile_corpus_messages m "
                          "JOIN profile_corpus_conversations c ON c.user=m.user "
                          "WHERE m.time_ms>=? AND m.time_ms<? ORDER BY m.rowid", (start_ms, end_ms))
 
     def iter_messages_like(self, patterns, limit=2000):
-        """Own messages matching any SQL LIKE pattern, hydrated like ``iter_messages``.
-
-        Deterministic sweeps (self-report recall) need the same context shape as
-        model payloads without paging through the whole corpus; the cap bounds a
-        pathological corpus and the sweep re-runs on every analysis pass anyway.
-        """
+        """Own messages matching any SQL LIKE pattern, hydrated like ``iter_messages``."""
         where = " OR ".join("m.text LIKE ?" for _ in patterns)
         rows = self.rows("SELECT m.rowid,m.id,m.user,c.name,c.is_group,c.external,m.seq,m.time_ms,m.text,m.context "
                          "FROM profile_corpus_messages m JOIN profile_corpus_conversations c ON c.user=m.user "
@@ -330,8 +360,6 @@ class ProfileCorpus:
 
     def _hydrate(self, rows):
         for row in rows:
-            # Imported screenshots seldom show times, but their order is what was on screen:
-            # an external chat's neighbors are its adjacent lines, without a time window.
             timed = not row.pop("external")
             before, before_unknown, before_inconsistent = self._neighbors(row, True, timed) if row["time_ms"] or not timed else ([], 0, 0)
             after, after_unknown, after_inconsistent = self._neighbors(row, False, timed) if row["time_ms"] or not timed else ([], 0, 0)
@@ -418,10 +446,10 @@ class ProfileCorpus:
                 name, group = row.get("name") or "", int(bool(row.get("isGroup")) or user.endswith("@chatroom"))
                 old = self.rows("SELECT name,is_group FROM profile_corpus_conversations WHERE user=?", (user,))
                 if old and (old[0]["name"], old[0]["is_group"]) != (name, group):
-                    self._changed()
-                    # Speaker attribution in group context also needs refreshing.
+                    self._changed(user)
                     if old[0]["is_group"] != group:
-                        self.db.execute("UPDATE profile_corpus_conversations SET refresh_required=1 WHERE user=?", (user,))
+                        self.db.execute("UPDATE profile_corpus_conversations SET refresh_required=CASE WHEN refresh_required=? "
+                                        "THEN refresh_required ELSE ? END WHERE user=?", (REFRESH_SOURCE, REFRESH_LOCAL, user))
                 latest = row.get("latest")
                 latest = latest if isinstance(latest, str) and len(latest) <= 512 else None
                 self.db.execute("INSERT INTO profile_corpus_conversations(user,name,is_group,catalog_generation,latest) "
@@ -434,8 +462,7 @@ class ProfileCorpus:
                 for row in removed:
                     for table in USER_TABLES:
                         self.db.execute(f"DELETE FROM {table} WHERE user=?", (row["user"],))
-                if removed:
-                    self._changed()
+                    self._changed(row["user"])
             self._meta("cursor", page.get("next"))
             self._meta("catalogComplete", page.get("next") is None)
 
@@ -447,7 +474,6 @@ class ProfileCorpus:
         """Whether the last sync round still has unfinished or failed chats."""
         value = self.meta("roundOpen")
         if value is None:
-            # Corpora from before this flag: an interrupted round leaves non-done chats.
             return bool(self.rows("SELECT 1 FROM profile_corpus_conversations WHERE state<>'done' LIMIT 1") and
                         self.meta("syncRound", 0))
         return bool(value)
@@ -456,8 +482,6 @@ class ProfileCorpus:
         """Close the round once every chat is done; failed chats keep it open for retry."""
         with self.lock, self.db:
             if not self.rows("SELECT 1 FROM profile_corpus_conversations WHERE state<>'done' LIMIT 1"):
-                # Reopening a changed projection is incremental, not a new complete source audit.
-                # Only begin() clears this stamp, so repeated updates cannot prolong its 12h window.
                 if self.meta("roundOpen", True) and self.meta("roundClosedAt") is None:
                     self._meta("roundClosedAt", int(time.time() * 1000))
                 self._meta("roundOpen", False)
@@ -484,7 +508,8 @@ class ProfileCorpus:
                             "WHERE user=?", (user,))
             self._meta("roundOpen", True)
 
-    def bind(self, user, status, force=False):
+    def bind(self, user, status, force=False, reread=False, patch=False):
+        """``force`` restages the chat; ``reread`` reads it again in place, dropping rows now excluded."""
         with self.lock, self.db:
             row = self.rows("SELECT * FROM profile_corpus_conversations WHERE user=?", (user,))[0]
             source, epoch = status.get("sourceFingerprint"), status.get("epoch")
@@ -496,12 +521,17 @@ class ProfileCorpus:
             changed = row["source"] is not None and (
                 row["epoch"] != epoch or ceiling < row["after_seq"] or
                 (ceiling == row["after_seq"] and row["revision"] != status.get("revision")))
-            if force or row["refresh_required"] or changed:
+            restage = bool(force or row["refresh_required"] or changed)
+            if restage:
                 for table in ("profile_corpus_staging_messages", "profile_corpus_staging_context", "profile_corpus_staging_proofs",
                               "profile_corpus_staging_reply_rows"):
                     self.db.execute(f"DELETE FROM {table} WHERE user=?", (user,))
                 self.db.execute("UPDATE profile_corpus_conversations SET rebuild=1,refresh_required=0,after_seq=0,"
                                 "ceiling=NULL,carry='[]',messages_read=0,excluded=0,proofs_complete=1 WHERE user=?", (user,))
+                row = self.rows("SELECT * FROM profile_corpus_conversations WHERE user=?", (user,))[0]
+            elif reread:
+                self.db.execute("UPDATE profile_corpus_conversations SET after_seq=0,ceiling=NULL,carry='[]',"
+                                "messages_read=0,excluded=0 WHERE user=?", (user,))
                 row = self.rows("SELECT * FROM profile_corpus_conversations WHERE user=?", (user,))[0]
             elif row["ceiling"] is not None:
                 ceiling = row["ceiling"]
@@ -509,9 +539,13 @@ class ProfileCorpus:
             read = _number(status.get("readCount"))
             unread = max(total - read, _number(status.get("skippedMessages")), _number(status.get("skippedCount")))
             partial = status.get("state") in ("partial", "error", "unsupported") or status.get("partial") is True or bool(status.get("error"))
+            receipts = (_receipts(status["autoReplyRevision"]) if "autoReplyRevision" in status and (restage or not patch)
+                        else row.get("auto_reply_revision"))
             self.db.execute("UPDATE profile_corpus_conversations SET source=?,epoch=?,revision=?,ceiling=?,unread=?,partial=?,"
-                            "source_revision=?,proofs_complete=CASE WHEN source IS NULL THEN 1 ELSE proofs_complete END WHERE user=?",
-                            (source, epoch, status.get("revision"), ceiling, unread, int(partial), status.get("sourceRevision"), user))
+                            "source_revision=?,auto_reply_revision=?,"
+                            "proofs_complete=CASE WHEN source IS NULL THEN 1 ELSE proofs_complete END WHERE user=?",
+                            (source, epoch, status.get("revision"), ceiling, unread, int(partial), status.get("sourceRevision"),
+                             receipts, user))
             return self.rows("SELECT * FROM profile_corpus_conversations WHERE user=?", (user,))[0]
 
     def page(self, user, rows, found, carry, excluded, expected_after, status, context_rows=(), reply_rows=()):
@@ -520,45 +554,95 @@ class ProfileCorpus:
             if (local["after_seq"] != expected_after or local["source"] != status.get("sourceFingerprint") or
                     local["epoch"] != status.get("epoch")):
                 raise SelfError("source-changed", "聊天读取进度或来源已变化")
-            message_table = "profile_corpus_staging_messages" if local["rebuild"] else "profile_corpus_messages"
-            context_table = "profile_corpus_staging_context" if local["rebuild"] else "profile_corpus_context"
-            proof_table = "profile_corpus_staging_proofs" if local["rebuild"] else "profile_corpus_proofs"
-            reply_table = "profile_corpus_staging_reply_rows" if local["rebuild"] else "profile_corpus_reply_rows"
-            own_delta = self._new_ids(message_table, found) if not local["rebuild"] else 0
-            context_delta = self._new_ids(context_table, context_rows) if not local["rebuild"] else 0
-            self.db.executemany(f"INSERT INTO {reply_table}(id,user,seq,payload) VALUES(?,?,?,?) "
-                                "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,payload=excluded.payload",
-                                [(json.dumps([user, item["id"]], ensure_ascii=False), user, item["seq"],
-                                  json.dumps(item, ensure_ascii=False, sort_keys=True)) for item in reply_rows])
-            # Hashes contain no message text. Keep all source identities so a
-            # former image/system row becoming typed text is not missed either.
-            proofs = [(user, item.get("id"), item.get("hash"), item["seq"]) for item in rows
-                      if isinstance(item.get("id"), str) and item.get("id") and
-                      isinstance(item.get("hash"), str) and item.get("hash")]
-            sync_round = self.meta("syncRound", 0)
-            self.db.executemany(f"INSERT INTO {proof_table}(user,msg_id,hash,seq,verified_round) VALUES(?,?,?,?,?) "
-                                "ON CONFLICT(user,msg_id) DO UPDATE SET hash=excluded.hash,seq=excluded.seq,"
-                                "verified_round=excluded.verified_round",
-                                [proof + (sync_round,) for proof in proofs])
-            if len(proofs) != len(rows):
-                self.db.execute("UPDATE profile_corpus_conversations SET proofs_complete=0 WHERE user=?", (user,))
-            self.db.executemany(f"INSERT INTO {message_table}(id,user,seq,time_ms,text,context) VALUES(?,?,?,?,?,?) "
-                                "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,time_ms=excluded.time_ms,"
-                                "text=excluded.text,context=excluded.context",
-                                [(item["id"], user, item["seq"], item["time_ms"], item["text"], item["context"]) for item in found])
-            self.db.executemany(f"INSERT INTO {context_table}(id,user,seq,time_ms,side,speaker,text,truncated) "
-                                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,time_ms=excluded.time_ms,"
-                                "side=excluded.side,speaker=excluded.speaker,text=excluded.text,truncated=excluded.truncated",
-                                [(item["id"], user, item["seq"], item["time_ms"], item["side"], item["speaker"],
-                                  item["text"], int(item["truncated"])) for item in context_rows])
+            own_delta, context_delta, removed, _ = self._write_rows(user, bool(local["rebuild"]), rows, found,
+                                                                    context_rows, reply_rows)
             self.db.execute("UPDATE profile_corpus_conversations SET after_seq=?,carry=?,messages_read=messages_read+?,excluded=excluded+?,"
                             "own_count=own_count+?,context_count=context_count+? WHERE user=?",
                             (rows[-1]["seq"], json.dumps(carry, ensure_ascii=False), len(rows), excluded, own_delta, context_delta, user))
             self.db.execute("UPDATE profile_corpus_conversations SET proofs_dirty=1 WHERE user=?", (user,))
-            if not local["rebuild"] and (found or context_rows):
-                # New context may change a previously analysed message's following
-                # lines even when no new own message was added.
-                self._changed()
+            if not local["rebuild"] and (found or context_rows or removed):
+                self._changed(user)
+
+    def _write_rows(self, user, staged, rows, found, context_rows, reply_rows):
+        """Write consecutive source ``rows`` as converted; return (own delta, context delta, removed, was kept)."""
+        message_table = "profile_corpus_staging_messages" if staged else "profile_corpus_messages"
+        context_table = "profile_corpus_staging_context" if staged else "profile_corpus_context"
+        proof_table = "profile_corpus_staging_proofs" if staged else "profile_corpus_proofs"
+        reply_table = "profile_corpus_staging_reply_rows" if staged else "profile_corpus_reply_rows"
+        own_delta = self._new_ids(message_table, found) if not staged else 0
+        context_delta = self._new_ids(context_table, context_rows) if not staged else 0
+        removed, was_kept = False, 0
+        if not staged:
+            kept = {item["id"] for item in context_rows}
+            identifiers = [json.dumps([user, item.get("id")], ensure_ascii=False)
+                           for item in rows if isinstance(item.get("id"), str)]
+            stale = [identifier for identifier in identifiers if identifier not in kept]
+            was_kept = len(context_rows) - context_delta
+            for start in range(0, len(stale), 400):
+                batch = stale[start:start + 400]
+                marks = ",".join("?" for _ in batch)
+                own = self.db.execute(f"DELETE FROM profile_corpus_messages WHERE id IN ({marks})", batch).rowcount
+                context = self.db.execute(f"DELETE FROM profile_corpus_context WHERE id IN ({marks})", batch).rowcount
+                own_delta, context_delta, removed = own_delta - own, context_delta - context, removed or bool(own or context)
+                was_kept += context
+        self.db.executemany(f"INSERT INTO {reply_table}(id,user,seq,payload) VALUES(?,?,?,?) "
+                            "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,payload=excluded.payload",
+                            [(json.dumps([user, item["id"]], ensure_ascii=False), user, item["seq"],
+                              json.dumps(item, ensure_ascii=False, sort_keys=True)) for item in reply_rows])
+        proofs = [(user, item.get("id"), item.get("hash"), item["seq"]) for item in rows
+                  if isinstance(item.get("id"), str) and item.get("id") and
+                  isinstance(item.get("hash"), str) and item.get("hash")]
+        sync_round = self.meta("syncRound", 0)
+        self.db.executemany(f"INSERT INTO {proof_table}(user,msg_id,hash,seq,verified_round) VALUES(?,?,?,?,?) "
+                            "ON CONFLICT(user,msg_id) DO UPDATE SET hash=excluded.hash,seq=excluded.seq,"
+                            "verified_round=excluded.verified_round",
+                            [proof + (sync_round,) for proof in proofs])
+        if len(proofs) != len(rows):
+            self.db.execute("UPDATE profile_corpus_conversations SET proofs_complete=0 WHERE user=?", (user,))
+        self.db.executemany(f"INSERT INTO {message_table}(id,user,seq,time_ms,text,context) VALUES(?,?,?,?,?,?) "
+                            "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,time_ms=excluded.time_ms,"
+                            "text=excluded.text,context=excluded.context",
+                            [(item["id"], user, item["seq"], item["time_ms"], item["text"], item["context"]) for item in found])
+        self.db.executemany(f"INSERT INTO {context_table}(id,user,seq,time_ms,side,speaker,text,truncated) "
+                            "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,time_ms=excluded.time_ms,"
+                            "side=excluded.side,speaker=excluded.speaker,text=excluded.text,truncated=excluded.truncated",
+                            [(item["id"], user, item["seq"], item["time_ms"], item["side"], item["speaker"],
+                              item["text"], int(item["truncated"])) for item in context_rows])
+        return own_delta, context_delta, removed, was_kept
+
+    def patch(self, user, rows, found, excluded, status, context_rows=(), reply_rows=(), end_carry=None):
+        """Rewrite already-read consecutive source rows in place; the read position stays."""
+        with self.lock, self.db:
+            local = self.rows("SELECT * FROM profile_corpus_conversations WHERE user=?", (user,))[0]
+            if (local["rebuild"] or not rows or rows[-1]["seq"] > local["after_seq"] or
+                    local["source"] != status.get("sourceFingerprint") or local["epoch"] != status.get("epoch")):
+                raise SelfError("source-changed", "聊天读取进度或来源已变化")
+            own_delta, context_delta, removed, was_kept = self._write_rows(user, False, rows, found, context_rows, reply_rows)
+            excluded_delta = excluded - (len(rows) - was_kept)
+            self.db.execute("UPDATE profile_corpus_conversations SET excluded=max(0,excluded+?),own_count=own_count+?,"
+                            "context_count=context_count+?,proofs_dirty=1 WHERE user=?",
+                            (excluded_delta, own_delta, context_delta, user))
+            if end_carry is not None:
+                self.db.execute("UPDATE profile_corpus_conversations SET carry=? WHERE user=?",
+                                (json.dumps(end_carry, ensure_ascii=False), user))
+            self._changed(user)
+
+    def set_receipts(self, user, revision):
+        """Record the automatic-reply receipt revision whose AI-sent rows this chat has dropped."""
+        with self.lock, self.db:
+            self.db.execute("UPDATE profile_corpus_conversations SET auto_reply_revision=? WHERE user=?",
+                            (_receipts(revision), user))
+
+    def present(self, user, identifiers):
+        """Which of these source message IDs this chat's saved context still holds."""
+        keys = [json.dumps([user, identifier], ensure_ascii=False) for identifier in identifiers]
+        found = set()
+        for start in range(0, len(keys), 400):
+            batch = keys[start:start + 400]
+            marks = ",".join("?" for _ in batch)
+            found.update(json.loads(row["id"])[1] for row in self.rows(
+                f"SELECT id FROM profile_corpus_context WHERE id IN ({marks})", tuple(batch)))
+        return found
 
     def _commit_rebuild(self, user):
         changed = False
@@ -573,8 +657,6 @@ class ProfileCorpus:
             removed = self.db.execute(f"DELETE FROM {table} WHERE user=? AND NOT EXISTS "
                                       f"(SELECT 1 FROM {staging} new WHERE new.id={table}.id)", (user,)).rowcount
             changed |= bool(different or removed)
-            # Free the sequence keys before a rebuilt Core projection renumbers
-            # messages. Upsert by identity preserves surviving own-message rowids.
             self.db.execute(f"UPDATE {table} SET seq=-rowid WHERE user=?", (user,))
             names = ",".join(("id", "user") + fields)
             updates = ",".join(f"{key}=excluded.{key}" for key in fields)
@@ -582,22 +664,15 @@ class ProfileCorpus:
                             f"ON CONFLICT(id) DO UPDATE SET {updates}", (user,))
             self.db.execute(f"DELETE FROM {staging} WHERE user=?", (user,))
         if changed:
-            self._changed()
+            self._changed(user)
         self.db.execute("DELETE FROM profile_corpus_proofs WHERE user=?", (user,))
         self.db.execute("INSERT INTO profile_corpus_proofs SELECT * FROM profile_corpus_staging_proofs WHERE user=?", (user,))
         self.db.execute("DELETE FROM profile_corpus_staging_proofs WHERE user=?", (user,))
         self._recount(user)
 
     def _mark_relevant_proofs(self, user):
-        """Verify only own words and the context candidates actually used around them.
-
-        Keep unknown-time candidates too: a later timestamp correction may make
-        them enter the model's context. Full hashes also cover omitted middles of
-        context excerpts, without re-reading unrelated chats' other messages.
-        """
+        """Verify only own words and the context candidates actually used around them."""
         self.db.execute("UPDATE profile_corpus_proofs SET relevant=0 WHERE user=? AND relevant<>0", (user,))
-        # Every private row can affect reply pairing, including a media barrier.
-        # The shared sync must also invalidate knowledge-base examples after edits.
         if self.meta("sharedReplies", False) and self.rows(
                 "SELECT 1 FROM profile_corpus_conversations WHERE user=? AND is_group=0", (user,)):
             self.db.execute("UPDATE profile_corpus_proofs SET relevant=1 WHERE user=?", (user,))
@@ -606,9 +681,6 @@ class ProfileCorpus:
         counts = self.rows("SELECT own_count,context_count FROM profile_corpus_conversations WHERE user=?", (user,))[0]
         if (counts["own_count"] >= 512 and
                 counts["own_count"] * (CONTEXT_ROWS + FOLLOWUP_ROWS + 1) >= counts["context_count"]):
-            # A dense chat needs one covering-index pass rather than two neighbor
-            # queries and many proof writes for every own message. Reverse the
-            # limits: a context row is wanted by own words before or after it.
             self.db.execute(f"WITH marked AS (SELECT seq,sum(side='self') OVER (ORDER BY seq "
                             f"ROWS BETWEEN {FOLLOWUP_ROWS} PRECEDING AND {CONTEXT_ROWS} FOLLOWING) wanted "
                             "FROM profile_corpus_context WHERE user=?) "
@@ -649,13 +721,7 @@ class ProfileCorpus:
                                 (user,))
 
     def replace_external(self, chats, unreadable=False):
-        """Mirror the imported external chats, rebuilt from Core's saved records each sync.
-
-        ``chats`` maps each corpus user (EXTERNAL_PREFIX + source id) to its name, own
-        message rows, context lines and excluded count. A source missing from it was
-        deleted or hidden in the import and leaves the corpus. When Core could not be
-        read, the chats mirrored last time stay as they were and the gap is reported.
-        """
+        """Mirror the imported external chats, rebuilt from Core's saved records each sync."""
         with self.lock, self.db:
             self._meta("externalGap", 1 if unreadable else 0)
             if unreadable:
@@ -664,11 +730,11 @@ class ProfileCorpus:
                 if row["user"] not in chats:
                     for table in USER_TABLES:
                         self.db.execute(f"DELETE FROM {table} WHERE user=?", (row["user"],))
-                    self._changed()
+                    self._changed(row["user"])
             for user, chat in chats.items():
                 old = self.rows("SELECT name FROM profile_corpus_conversations WHERE user=?", (user,))
                 if old and old[0]["name"] != chat["name"]:
-                    self._changed()
+                    self._changed(user)
                 read = len(chat["context"]) + chat["excluded"]
                 self.db.execute("INSERT INTO profile_corpus_conversations(user,name,is_group,external,state,proofs_complete) "
                                 "VALUES(?,?,0,1,'done',1) ON CONFLICT(user) DO UPDATE SET name=excluded.name,external=1,"
@@ -743,8 +809,6 @@ class Reader:
             self.corpus.begin()
         self._discover()
         self._progress()
-        # The age limit avoids another source audit, not a check of Core's local projection.
-        # Events can be missed while the plugin is closed; batch-check done chats on reuse too.
         if resume or reused:
             self._recheck_done()
         batched = self._skip_unchanged()
@@ -765,8 +829,6 @@ class Reader:
                     raise SelfError(code, "聊天来源不可用或已切换，请恢复连接或重新分析") from None
                 if code == "verification-unavailable":
                     raise
-                # Keep this chat's committed corpus and continue; the failed chat is
-                # reported as a gap and retried when the round is resumed.
                 self.corpus.finish(row["user"], failed=True,
                                    gap="noncontiguous-messages" if code == "invalid-page" else "unreadable-conversations")
             self._progress()
@@ -776,8 +838,7 @@ class Reader:
         return self.corpus.counts()
 
     def _still_current(self):
-        """A reused sync must pass the check every stage ends with. Core can rebuild a chat within
-        the window, and reusing the sync then would stop each run until the window ran out."""
+        """A reused sync must pass the check every stage ends with. Core can rebuild a chat within"""
         rows = self.corpus.rows("SELECT user,epoch FROM profile_corpus_conversations WHERE state='done' AND external=0 "
                                 "ORDER BY user LIMIT 1")
         if not rows:
@@ -787,12 +848,7 @@ class Reader:
                 status.get("epoch") == rows[0]["epoch"])
 
     def _recheck_done(self):
-        """Cheaply re-audit chats finished earlier in this round instead of re-verifying proofs.
-
-        ``sourceRevision`` covers every message shard and the source process, so it changes after a
-        restart or any new message anywhere; it cannot tell whether this chat changed. Core's per-chat
-        projection identity also catches updates whose ``message.new`` event was missed by the plugin.
-        """
+        """Cheaply re-audit chats finished earlier in this round instead of re-verifying proofs."""
         source = self.corpus.meta("source")
         rows = self.corpus.rows("SELECT * FROM profile_corpus_conversations "
                                 "WHERE state='done' AND external=0 ORDER BY user")
@@ -850,11 +906,7 @@ class Reader:
             seen.add(cursor)
 
     def _external(self):
-        """Add the owner's saved messages from imported external chats.
-
-        Friends bound to this WeChat account and external-only friends are included; each
-        import source is one chat. Only records confirmed in the import are served by Core.
-        """
+        """Add the owner's saved messages from imported external chats."""
         get = getattr(self.core, "get", None)
         if not callable(get):
             return
@@ -899,8 +951,6 @@ class Reader:
                 self.account, user, audit=True,
                 **({"audit_highwater": highwater} if highwater is not None else {})))
         except TypeError:
-            # Older adapters do not expose source metadata auditing. Their
-            # epoch/revision remains usable, without claiming fresh source checks.
             status = retry_unavailable(lambda: self.core.history_status(self.account, user))
         current = status.get("currentSourceFingerprint", status.get("sourceFingerprint"))
         if current is not None and current != self.corpus.meta("source"):
@@ -920,7 +970,7 @@ class Reader:
                 response = retry_unavailable(lambda: many(self.account, [row["user"] for row in batch]))
             except Exception as exc:
                 if not paired and getattr(exc, "code", None) == "not-found":
-                    return None  # an older Core without the batch route
+                    return None
                 if getattr(exc, "code", None) == "source-changed":
                     raise SelfError("source-changed", "聊天来源已变化，已保留原有资料库") from None
                 raise
@@ -936,12 +986,7 @@ class Reader:
         return paired
 
     def _skip_unchanged(self):
-        """Finish, in batches, chats whose newest source row is still the end of their last read.
-
-        Returns False when Core cannot batch, leaving each chat to the per-chat prefix audit.
-        Batched skipping trusts the directory position and Core's projection identity; a message
-        removed or inserted behind an unchanged newest row waits for that chat's next change.
-        """
+        """Finish, in batches, chats whose newest source row is still the end of their last read."""
         rows = [row for row in self.corpus.rows("SELECT * FROM profile_corpus_conversations "
                                                 "WHERE state='pending' AND external=0 ORDER BY user")
                 if self._skippable(row)]
@@ -966,20 +1011,15 @@ class Reader:
     def _current(row, status):
         """Whether Core's projection is still exactly the one this chat was last read from."""
         watermark = status.get("watermark") or {}
-        return (status.get("state") == "ready" and status.get("importing") is not True and not status.get("error") and
+        return (_same_receipts(row, status) and
+                status.get("state") == "ready" and status.get("importing") is not True and not status.get("error") and
                 status.get("sourceFingerprint") == row["source"] and status.get("epoch") == row["epoch"] and
                 status.get("revision") == row["revision"] and status.get("highwater") == row["prefix_ceiling"] and
                 watermark.get("seq") == row["after_seq"] and
                 _number(status.get("readCount")) >= _number(status.get("totalCount")))
 
     def _unchanged(self, row):
-        """Whether a chat can be skipped without re-reading or re-verifying its saved text.
-
-        The directory's newest row must equal the highwater of the last complete read, and the
-        aggregate signature of that read prefix must be the same, so no message was added, removed
-        or renumbered. An in-place text edit behind the prefix is not detected here; reply examples
-        are still checked against their original messages whenever retrieval returns them.
-        """
+        """Whether a chat can be skipped without re-reading or re-verifying its saved text."""
         if not self._skippable(row):
             return False
         status = self._audit(row["user"], row["prefix_ceiling"])
@@ -990,9 +1030,10 @@ class Reader:
         """Return whether this chat needs rebuilding, without treating failed checks as edits."""
         if row["source"] is None or "sourceRevision" not in audit:
             return False
-        if row["refresh_required"]:
-            return True
+        refresh = row["refresh_required"]
         if row["rebuild"]:
+            if refresh == REFRESH_SOURCE:
+                return True
             return audit.get("sourceRevision") is None or row["source_revision"] != audit.get("sourceRevision")
         signature = audit.get("sourcePrefixSignature")
         prefix_changed = (row["prefix_signature"] is not None and signature is not None and
@@ -1001,11 +1042,10 @@ class Reader:
         if prefix_changed and not pending_only:
             return True
         revision = audit.get("sourceRevision")
-        if not pending_only and revision is not None and row["source_revision"] == revision:
+        if (not pending_only and refresh != REFRESH_SOURCE and revision is not None and
+                row["source_revision"] == revision):
             return False
         if not row["proofs_complete"]:
-            # Legacy records have no complete source proof set. One local
-            # refresh supplies it while preserving all unchanged row identities.
             return True
         self.current_chat_done, self.current_chat_total = 0, 0
         self._progress(phase="verifying")
@@ -1076,7 +1116,6 @@ class Reader:
                 advanced_at = now
                 best_read, best_seq = max(best_read, read), max(best_seq, seq)
             if status.get("state") in ("error", "unsupported") or now - advanced_at >= PREPARE_TIMEOUT:
-                # Keep the known source shortfall even if preparation cannot finish.
                 if status.get("sourceFingerprint") is not None:
                     self._guard(status)
                     self.corpus.bind(user, status)
@@ -1093,19 +1132,109 @@ class Reader:
         self._guard(status)
         return status
 
+    def _convert(self, row, rows, carry):
+        """Corpus rows for consecutive source ``rows`` of chat ``row``, starting from ``carry``."""
+        user = row["user"]
+        found, context_rows, excluded = [], [], 0
+        for item in rows:
+            text = _plain(item, self.account, user)
+            if text is None:
+                excluded += 1
+                carry = []
+                continue
+            context_line = _context_row(item, text, user, bool(row["is_group"]))
+            context_rows.append(context_line)
+            if item["side"] == "self":
+                found.append({"id": context_line["id"], "seq": item["seq"],
+                              "time_ms": _timestamp(item.get("time")), "text": text, "context": "\n".join(carry)})
+            carry = (carry + [context_line["speaker"] + "：" + context_line["text"]])[-CONTEXT_ROWS:]
+        self.context.check()
+        reply_rows = []
+        if not row["is_group"]:
+            from self_samples import _plain as reply_plain
+            for item in rows:
+                plain = reply_plain(item, user, self.account)
+                reply_rows.append({**plain, "kind": "text"} if plain else
+                                  {"id": item["id"], "seq": item["seq"], "hash": item.get("hash") or "",
+                                   "kind": "barrier"})
+        return found, context_rows, reply_rows, excluded, carry
+
+    def _source_rows(self, user, after, upto, epoch):
+        """Source rows after..upto of an already-read chat, checked for continuity."""
+        rows = []
+        while after < upto:
+            self.context.check()
+            page = retry_unavailable(lambda: self.core.history_messages(self.account, user, after=after,
+                                                                        limit=min(PAGE_SIZE, upto - after)))
+            self.context.check()
+            self._guard(page, epoch)
+            items = page.get("messages")
+            if not isinstance(items, list):
+                raise SelfError("invalid-page", "聊天消息分页结构无效")
+            items = [item for item in items if type(item.get("seq")) is int and item["seq"] <= upto]
+            if not items or any(item["seq"] != after + index + 1 for index, item in enumerate(items)):
+                raise SelfError("invalid-page", "聊天消息分页不连续")
+            rows.extend(items)
+            after = items[-1]["seq"]
+        return rows
+
+    def _drop_auto_replies(self, local, status):
+        """Drop messages newly marked as AI-sent from an already-read chat, reading only around them."""
+        user = local["user"]
+        fetch = getattr(self.core, "history_auto_replies", None)
+        if not callable(fetch):
+            return False
+        try:
+            response = retry_unavailable(lambda: fetch(self.account, user))
+        except Cancelled:
+            raise
+        except Exception as exc:
+            if getattr(exc, "code", None) == "not-found":
+                return False
+            raise
+        self.context.check()
+        messages = response.get("messages") if isinstance(response, dict) else None
+        if (not isinstance(messages, list) or "autoReplyRevision" not in response or
+                any(not isinstance(item, dict) or not isinstance(item.get("id"), str) or type(item.get("seq")) is not int
+                    for item in messages)):
+            raise SelfError("invalid-page", "自动回复记录结构无效")
+        self._guard(response, status.get("epoch"))
+        after_seq = local["after_seq"]
+        marked = {item["id"]: item["seq"] for item in messages if 0 < item["seq"] <= after_seq}
+        targets = sorted(marked[identifier] for identifier in self.corpus.present(user, list(marked)))
+        windows = []
+        for seq in targets:
+            start, end = max(1, seq - CONTEXT_ROWS), min(after_seq, seq + CONTEXT_ROWS)
+            if windows and start <= windows[-1][2] + 1:
+                windows[-1][2] = end
+            else:
+                windows.append([start, seq, end])
+        for start, first, end in windows:
+            rows = self._source_rows(user, start - 1, end, status.get("epoch"))
+            carry = self._convert(local, [item for item in rows if item["seq"] < first], [])[4]
+            written = [item for item in rows if item["seq"] >= first]
+            found, context_rows, reply_rows, excluded, carry = self._convert(local, written, carry)
+            self.corpus.patch(user, written, found, excluded, status, context_rows=context_rows, reply_rows=reply_rows,
+                              end_carry=carry if end == after_seq else None)
+        self.corpus.set_receipts(user, response["autoReplyRevision"])
+        return True
+
     def _read(self, row, force_rebuild=False):
         user = row["user"]
         audit = self._audit(user, row["prefix_ceiling"])
         rebuild = force_rebuild or self._verify_previous(row, audit)
+        reread =not rebuild and row["source"] is not None and not _same_receipts(row, audit)
         status = self._ready(user, rebuild=rebuild)
-        local = self.corpus.bind(user, status, force=rebuild)
+        local = self.corpus.bind(user, status, force=rebuild, patch=reread)
+        if reread and not local["rebuild"]:
+            if self._drop_auto_replies(local, status):
+                local = self.corpus.rows("SELECT * FROM profile_corpus_conversations WHERE user=?", (user,))[0]
+            else:
+                local = self.corpus.bind(user, status, reread=True)
         baseline = audit
         highwater = status.get("highwater")
         if highwater is not None and (audit.get("sourcePrefixCeiling") != highwater or
                                       audit.get("sourcePrefixSignature") is None):
-            # The old-prefix audit detects edits/additions behind its highwater.
-            # Only advancing chats need a second aggregate to establish the new
-            # checkpoint; this is never repeated for each message page.
             baseline = self._audit(user, highwater)
         after, carry, ceiling = local["after_seq"], json.loads(local["carry"]), local["ceiling"]
         self.current_chat_done, self.current_chat_total = after, ceiling
@@ -1124,30 +1253,7 @@ class Reader:
             rows = [item for item in rows if type(item.get("seq")) is int and item["seq"] <= ceiling]
             if not rows or any(item["seq"] != after + index + 1 for index, item in enumerate(rows)):
                 raise SelfError("invalid-page", "聊天消息分页不连续")
-            found, context_rows, excluded = [], [], 0
-            for item in rows:
-                text = _plain(item, self.account, user)
-                if text is None:
-                    excluded += 1
-                    carry = []
-                    continue
-                context_line = _context_row(item, text, user, bool(row["is_group"]))
-                context_rows.append(context_line)
-                if item["side"] == "self":
-                    found.append({"id": context_line["id"], "seq": item["seq"],
-                                  "time_ms": _timestamp(item.get("time")), "text": text, "context": "\n".join(carry)})
-                carry = (carry + [context_line["speaker"] + "：" + context_line["text"]])[-CONTEXT_ROWS:]
-            self.context.check()
-            reply_rows = []
-            if not row["is_group"]:
-                from self_samples import _plain as reply_plain
-                for item in rows:
-                    # Only style-eligible original text is retained here. Everything
-                    # else is an explicit pairing barrier, never media/raw payloads.
-                    plain = reply_plain(item, user, self.account)
-                    reply_rows.append({**plain, "kind": "text"} if plain else
-                                      {"id": item["id"], "seq": item["seq"], "hash": item.get("hash") or "",
-                                       "kind": "barrier"})
+            found, context_rows, reply_rows, excluded, carry = self._convert(row, rows, carry)
             self.corpus.page(user, rows, found, carry, excluded, after, status,
                              context_rows=context_rows, reply_rows=reply_rows)
             after = rows[-1]["seq"]
@@ -1160,8 +1266,6 @@ class Reader:
         self.corpus.finish(user)
         if (row["source"] is not None and "sourceRevision" in audit and
                 (audit.get("sourceRevision") is None or row["source_revision"] != audit.get("sourceRevision"))):
-            # A new own message can make old, previously unused context relevant.
-            # Check those newly selected dependencies before exposing an analysis.
             current = self.corpus.rows("SELECT * FROM profile_corpus_conversations WHERE user=?", (user,))[0]
             try:
                 refresh = self._verify_previous(current, audit, pending_only=True)

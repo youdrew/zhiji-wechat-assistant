@@ -14,7 +14,7 @@ from self_periods import OUTPUT_FORMAT_NOTE, RUN_ON_HINT, Period, PeriodStore, f
 from self_worldview import (INNER, ITEMS, SCALES, TABLE, VIEWS, POLITICAL_ITEMS, POLITICAL_WEIGHTS, WorldviewAnswers,
                             parse_view, save_worldview_edit, worldview_detail, worldview_score,
                             worldview_letters, worldview_style, worldview_view, matched_count)
-from period_fixtures import Corpus, fresh_store, ms
+from test_attachment import Corpus, fresh_store, ms
 
 
 def settled(score):
@@ -75,8 +75,6 @@ def run(store, corpus, months=6, depth="basic"):
 
 class Instrument(unittest.TestCase):
     def test_weighted_scores_match_the_pinned_upstream_formula(self):
-        # Reference vector: original question number modulo 5 + 1; upstream quiz.html
-        # gives equality=47.435897%, liberty=52.34375%. Convert to our 1..5 axes.
         rows = [{"item": item, "pass": 0, "answer": row["number"] % 5 + 1, "users": ["chat"]}
                 for item, row in POLITICAL_ITEMS.items()]
         self.assertEqual(worldview_score(rows, "pol_econ")["score"], 3.1)
@@ -87,7 +85,6 @@ class Instrument(unittest.TestCase):
         rows = [{"item": 1001, "pass": 0, "answer": 5, "users": ["chat"]}]
         self.assertIsNone(worldview_score(rows, "pol_econ")["score"])
         weights = POLITICAL_WEIGHTS["pol_econ"]
-        # Half the questions with the smallest weights are less than half the weight.
         ids = sorted(weights, key=lambda item: abs(weights[item]))[:11]
         rows = [{"item": item, "pass": 0, "answer": 3, "users": ["chat"]} for item in ids]
         self.assertIsNone(worldview_score(rows, "pol_econ")["score"])
@@ -284,7 +281,6 @@ class Answering(unittest.TestCase):
         value = {'answer': None, 'proposed': None, 'confidence': '中', 'why': '合成时期看法'}
         votes = [{'id': f'synthetic-{index}', 'user': 'synthetic-chat', 's': 1, 'k': '自述',
                   'text': f'合成依据{index}', 'time': index} for index in range(8)]
-        # An imported/legacy collection can exceed today's four-citation generation limit.
         answers.save('2026H1', 101, 0, value, votes)
         observed = worldview_view(self.store)['periods'][0]['views'][VIEWS[101]]
         self.assertEqual((len(observed['evidence']), observed['evidenceTotal']), (8, 8))

@@ -1,7 +1,6 @@
 """RPC entry for 自我剖析. All runtime data stays in the host-assigned local directory.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import threading
 
 from kyf_plugin import CoreError, Plugin, RpcError
@@ -49,6 +48,12 @@ register("self.periods", lambda app, account, params, ctx: app.periods(account))
 register("self.periodDetail", lambda app, account, params, ctx: app.period_detail(account, params))
 register("self.periodEvidence", lambda app, account, params, ctx: app.period_evidence(account, params))
 register("self.periodEdit", lambda app, account, params, ctx: app.period_edit(account, params))
+register("self.attachment", lambda app, account, params, ctx: app.attachment(account))
+register("self.attachmentDetail", lambda app, account, params, ctx: app.attachment_detail(account, params))
+register("self.attachmentEvidence", lambda app, account, params, ctx: app.period_evidence(account, params, "attachment"))
+register("self.attachmentCandidates", lambda app, account, params, ctx: app.attachment_candidates(account, params))
+register("self.attachmentTarget", lambda app, account, params, ctx: app.attachment_target(account, params))
+register("self.attachmentEdit", lambda app, account, params, ctx: app.attachment_edit(account, params))
 register("self.worldview", lambda app, account, params, ctx: app.worldview(account))
 register("self.worldviewDetail", lambda app, account, params, ctx: app.worldview_detail(account, params))
 register("self.worldviewEvidence", lambda app, account, params, ctx: app.period_evidence(account, params, "worldview8"))
@@ -69,6 +74,7 @@ register("self.draftStatus", lambda app, account, params, ctx: app.draft_status(
 register("self.draftPause", lambda app, account, params, ctx: app.draft_pause(account))
 register("self.reply", lambda app, account, params, ctx: app.reply(account, params))
 register("self.replyStatus", lambda app, account, params, ctx: app.reply_status(account))
+register("self.trialFriends", lambda app, account, params, ctx: app.trial_friends(account))
 register("self.tags", lambda app, account, params, ctx: app.tags(account))
 register("self.tagsAnalyze", lambda app, account, params, ctx: app.tags_analyze(account))
 register("self.tagsPause", lambda app, account, params, ctx: app.tags_pause(account))

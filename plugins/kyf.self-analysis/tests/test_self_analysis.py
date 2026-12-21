@@ -1,7 +1,6 @@
 """Synthetic-only indexing/retrieval tests. No local WeChat or model service is opened.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import copy
 import hashlib
 import json
@@ -49,10 +48,10 @@ class Core:
         self.rebuilds = []
         self.hook = None
         self.version = 1
-        self.positioned = False  # report directory ``latest`` and status ``highwater`` like Core
+        self.positioned = False
         self.prepares = []
 
-    def scope(self):
+    def scope(self, account=None):
         return {"account": self.account}
 
     def get(self, path, **query):
@@ -66,10 +65,14 @@ class Core:
     def self_profile(self, account):
         return {"style": "自然简短", "background": "不应进入风格上下文的背景", "version": self.version}
 
+    def confirmed_memories(self, account, user):
+        assert account == self.account
+        return []
+
     def history_conversations(self, account, after=None, limit=500):
         users = sorted(self.live)
         start = users.index(after) + 1 if after else 0
-        page = users[start:start + 1]  # exercise real directory pagination
+        page = users[start:start + 1]
         return {"account": account, "sourceFingerprint": self.source,
                 "conversations": [{"user": user, "name": "合成朋友" + user, "isGroup": False,
                                    **({"latest": self.position(self.live[user])} if self.positioned else {})}
@@ -149,6 +152,15 @@ class Tests(unittest.TestCase):
         self.service.close()
         self.temp.cleanup()
 
+    def test_new_message_marks_conversation_and_schedules_analysis(self):
+        from unittest.mock import patch
+
+        store, _ = self.service._account(self.account)
+        with patch.object(store, "mark_stale") as stale, patch.object(self.service.auto_update, "changed") as update:
+            self.service.changed(self.account, "sample-contact")
+        stale.assert_called_once_with("sample-contact")
+        update.assert_called_once_with(self.account)
+
     def build(self, mode="incremental"):
         self.service.build(self.account, mode)
         store, worker = self.service.accounts[self.account]
@@ -192,7 +204,6 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.core.prepares, [])
         self.assertEqual(self.core.verifies, [])
         self.assertEqual((status["build"]["state"], status["coverage"]["indexedConversations"]), ("complete", 2))
-        # A new newest message or a new-message event brings a chat back.
         self.core.live["friend-a"].append(message(7, "self", "我来订位置"))
         store.mark_stale("not-selected-friend")
         self.build()
@@ -202,7 +213,6 @@ class Tests(unittest.TestCase):
         self.core.prepares.clear()
         self.build()
         self.assertEqual(self.core.prepares, [])
-        # A chat whose last read failed is retried even though its newest row is unchanged.
         self.core.live["friend-a"].append(message(8, "other", "那就七点"))
         self.core.fail.add("friend-a")
         _, status = self.build()
@@ -292,7 +302,6 @@ class Tests(unittest.TestCase):
         self.core.hook = None
         self.build()
         self.assertEqual(store.counts()["samples"], 300)
-        # Force another late read; reset must leave an empty index.
         self.core.live["friend-a"] += [message(601, "other", "新的周末邀请"), message(602, "self", "新的回复")]
         entered.clear(); release.clear()
         def hold_new(user, after):
@@ -304,8 +313,6 @@ class Tests(unittest.TestCase):
         release.set(); worker.thread.join(3)
         self.assertEqual(store.counts()["samples"], 0)
         self.assertEqual(store.meta("build")["state"], "idle")
-        # reset owns the worker lifecycle lock while acknowledging cancellation
-        # and clearing; another RPC cannot start a job between those two steps.
         pause = worker.pause
         observed = []
         def checked_pause():
@@ -340,7 +347,6 @@ class Tests(unittest.TestCase):
         self.assertFalse(self.service.context(self.account, validation)["valid"])
 
     def test_context_can_put_the_same_friend_first(self):
-        """分析与建议 (2026-11-09) asks for the user's replies to this friend before anyone else's."""
         self.core.live["friend-a"] = dialogue(count=5)
         self.build()
         query = {"query": "对方：周末一起吃饭", "budgetChars": 6000, "limit": 4}
@@ -520,7 +526,6 @@ class Tests(unittest.TestCase):
         self.core.verifies.clear()
         self.build()
         self.assertLessEqual(sum(len(call["items"]) for call in self.core.verifies), 500)
-        # An old middle deletion is outside tail checking, but cannot be returned.
         self.core.live["friend-a"] = self.core.live["friend-a"][2:]
         result = self.service.search(self.account, {"query": "周末一起吃饭0", "beforeTimeMs": BASE + 3000})
         self.assertFalse(result["available"])
@@ -550,8 +555,6 @@ class PrepareTimingTests(unittest.TestCase):
         return outcome[0], clock[0]
 
     def test_advancing_import_survives_well_past_the_wall_clock_total(self):
-        # A huge first import keeps advancing readCount; readiness may arrive far
-        # beyond the 180s no-progress budget and must not be failed by it.
         def status(now):
             ready = now >= 300
             read = int(now // 10)

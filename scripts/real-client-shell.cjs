@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, session, shell, screen, Tray } = require("electron");
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, session, shell, screen, Tray } = require("electron");
 // Modified by Know Your Friends, 2026-10-10: isolated native image preview windows.
 // Modified by Know Your Friends, 2026-10-10: independent 知己分析 windows with draft flush on exit.
 // Modified 2026-10-13: a generic docked plugin panel, host-picked files as Core file grants and plugin-page-only frames.
@@ -122,6 +122,7 @@ if (process.platform !== "win32" || !url || (!selfTest && !/^[a-f0-9]{64}$/.test
   let modelTracesHost = null;
   let modelTracesWindow = null;
   let imagePreviews = null;
+  let imageTransfer = null;
   let friendWindows = null;
   let selfAnalysisWindow = null;
   let historyWindows = null;
@@ -328,6 +329,15 @@ if (process.platform !== "win32" || !url || (!selfTest && !/^[a-f0-9]{64}$/.test
     });
     require("./chat-link-host.cjs").attachChatLinks({ ipcMain, trustedMainFrame: trustedClientFrame, shell,
       available: () => !selfTest && !updateValidation && !exiting && updateHandoff === "none" });
+    // Added 2026-12-14: drag a chat image out of the main or a chat window as its original file.
+    ipcMain.on("real-client:image-drag", (event, value) => {
+      const scope = require("./image-preview.cjs").imageScope(value);
+      if (trustedClientFrame(event) && scope && imageTransfer && !selfTest && !updateValidation && !exiting)
+        void imageTransfer.drag(event.sender, scope);
+    });
+    ipcMain.on("real-client:image-drag-release", event => {
+      if (trustedClientFrame(event)) imageTransfer?.release(event.sender);
+    });
     ipcMain.on("real-client:close-image-previews", event => {
       if (trustedClientFrame(event)) imagePreviews?.closeAll();
     });
@@ -538,8 +548,12 @@ if (process.platform !== "win32" || !url || (!selfTest && !/^[a-f0-9]{64}$/.test
           devTools: false,
         },
       });
+      if (!selfTest && screen) imageTransfer = require("./image-transfer.cjs").createImageTransfer({
+        clientUrl: url, nativeImage, fallbackIcon: path.join(ROOT, "chatui", "assets", "app-icon.png"),
+      });
       if (!selfTest && screen) imagePreviews = require("./image-preview.cjs").createImagePreviews({
-        BrowserWindow, mainWindow: window, clientUrl: url, screen,
+        BrowserWindow, mainWindow: window, clientUrl: url, screen, ipcMain, transfer: imageTransfer,
+        preload: path.join(__dirname, "image-viewer-preload.cjs"),
       });
       if (!selfTest && screen) friendWindows = require("./friend-windows.cjs").createFriendWindows({
         BrowserWindow, mainWindow: window, clientUrl: url, screen, ipcMain, dialog, userDataPath: userData,
@@ -551,7 +565,7 @@ if (process.platform !== "win32" || !url || (!selfTest && !/^[a-f0-9]{64}$/.test
       });
       if (!selfTest && screen) historyWindows = require("./history-windows.cjs").createHistoryWindows({
         BrowserWindow, mainWindow: window, clientUrl: url, screen, ipcMain, trustedMainFrame: trustedClientFrame,
-        openerWindow, openImagePreview: scope => imagePreviews?.open(scope) ?? false,
+        openerWindow, openImagePreview: scope => imagePreviews?.open(scope) ?? false, imageTransfer,
       });
       if (!selfTest && screen) externalImportWindows = require("./external-import-windows.cjs").createExternalImportWindows({
         BrowserWindow, mainWindow: window, clientUrl: url, screen, ipcMain, dialog, trustedMainFrame: trustedClientFrame,

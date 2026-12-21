@@ -6,10 +6,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>读懂聊天 · 知己演示</title>
-  <link rel="stylesheet" href="message-analysis.css?v=rounds-2.2">
-  <link rel="stylesheet" href="advisor-panel.css?v=rounds-2.2">
-  <link rel="stylesheet" href="demo.css?v=rounds-2.2">
-  <script src="demo.js?v=rounds-2.2" defer></script>
+  <link rel="stylesheet" href="message-analysis.css?v=community-2.4">
+  <link rel="stylesheet" href="advisor-panel.css?v=community-2.4">
+  <link rel="stylesheet" href="demo.css?v=community-2.4">
+  <script src="demo.js?v=community-2.4" defer></script>
 </head>
 <body class="theme-light">
   <div class="demo-window">
@@ -30,6 +30,11 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg>
           <input id="session-search" type="search" aria-label="搜索演示好友" placeholder="搜索">
         </label></div>
+        <div class="demo-groups" role="group" aria-label="会话分组">
+          <button type="button" aria-pressed="true" data-group="all">全部</button>
+          <button type="button" aria-pressed="false" data-group="pending">待我回复</button>
+          <button type="button" aria-pressed="false" data-group="friends">好友</button>
+        </div>
         <div id="session-list" role="group" aria-label="选择演示好友"></div>
         <p id="session-empty" class="session-empty" hidden>没有找到这位演示好友</p>
       </aside>

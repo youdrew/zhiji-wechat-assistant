@@ -2,35 +2,187 @@
   "schema": 1,
   "id": "kyf.self-analysis",
   "name": "自我剖析",
-  "version": "0.9.0",
-  "description": "统一同步本人聊天，增量更新资料、标签、性格倾向、性格时间线、三观、三观时间线和表达知识库；保留人工修正与原文依据",
+  "version": "0.10.0",
+  "description": "统一同步本人聊天，增量更新资料、标签、性格与关系动机、时间线、依恋、三观和表达知识库；保留人工修正与原文依据",
   "author": "Know Your Friends",
-  "core": { "api": [1] },
-  "runtime": { "type": "python", "entry": "backend/main.py" },
-  "models": { "main": "自我剖析", "judge": "聊天窗口筛选" },
-  "events": ["message.new"],
+  "core": {
+    "api": [
+      1
+    ]
+  },
+  "runtime": {
+    "type": "python",
+    "entry": "backend/main.py"
+  },
+  "models": {
+    "main": "自我剖析",
+    "judge": "聊天窗口筛选"
+  },
+  "events": [
+    "message.new"
+  ],
   "contributes": {
     "settings": {
       "schema": 1,
-      "groups": [{
-        "id": "analysis", "title": "自我剖析",
-        "fields": [
-          { "key": "analysisDepth", "title": "分析深度", "type": "select", "default": "deep",
-            "options": [{ "value": "basic", "label": "基础" }, { "value": "standard", "label": "标准" },
-                        { "value": "deep", "label": "深度" }] },
-          { "key": "analysisGrain", "title": "分析时间颗粒度", "type": "select", "default": "6",
-            "options": [{ "value": "3", "label": "3 个月" }, { "value": "6", "label": "6 个月" }, { "value": "12", "label": "1 年" },
-                        { "value": "24", "label": "2 年" }, { "value": "60", "label": "5 年" }] }
-        ]
-      }, {
-        "id": "trial", "title": "聊天试用",
-        "fields": [
-          { "key": "replyDepth", "title": "回答检索深度", "type": "select", "default": "auto",
-            "options": [{ "value": "auto", "label": "自动（先判断再回）" }, { "value": "basic", "label": "基础" },
-                        { "value": "standard", "label": "标准" }, { "value": "deep", "label": "深度" }] }
-        ]
-      }]
+      "groups": [
+        {
+          "id": "analysis",
+          "title": "自我剖析",
+          "fields": [
+            {
+              "key": "autoUpdate",
+              "title": "自动增量更新",
+              "type": "boolean",
+              "default": true,
+              "description": "首次统一分析成功后，在后台按安静周期增量更新；关闭后不启动新任务。"
+            },
+            {
+              "key": "analysisDepth",
+              "title": "分析深度",
+              "type": "select",
+              "default": "deep",
+              "options": [
+                {
+                  "value": "basic",
+                  "label": "基础"
+                },
+                {
+                  "value": "standard",
+                  "label": "标准"
+                },
+                {
+                  "value": "deep",
+                  "label": "深度"
+                }
+              ]
+            },
+            {
+              "key": "analysisGrain",
+              "title": "分析时间颗粒度",
+              "type": "select",
+              "default": "6",
+              "options": [
+                {
+                  "value": "3",
+                  "label": "3 个月"
+                },
+                {
+                  "value": "6",
+                  "label": "6 个月"
+                },
+                {
+                  "value": "12",
+                  "label": "1 年"
+                },
+                {
+                  "value": "24",
+                  "label": "2 年"
+                },
+                {
+                  "value": "60",
+                  "label": "5 年"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "trial",
+          "title": "聊天试用",
+          "fields": [
+            {
+              "key": "replyDepth",
+              "title": "回答检索深度",
+              "type": "select",
+              "default": "auto",
+              "options": [
+                {
+                  "value": "auto",
+                  "label": "自动（先判断再回）"
+                },
+                {
+                  "value": "basic",
+                  "label": "基础"
+                },
+                {
+                  "value": "standard",
+                  "label": "标准"
+                },
+                {
+                  "value": "deep",
+                  "label": "深度"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "autoReply",
+          "title": "自动回复",
+          "fields": [
+            {
+              "key": "replyEngine",
+              "title": "回复方式",
+              "type": "select",
+              "default": "agent",
+              "options": [
+                {
+                  "value": "agent",
+                  "label": "Agent：先查资料再回"
+                },
+                {
+                  "value": "single",
+                  "label": "单次生成（更快）"
+                }
+              ]
+            },
+            {
+              "key": "replyThinking",
+              "title": "思考强度",
+              "type": "select",
+              "default": "medium",
+              "options": [
+                {
+                  "value": "low",
+                  "label": "低（不思考，最快）"
+                },
+                {
+                  "value": "medium",
+                  "label": "中"
+                },
+                {
+                  "value": "high",
+                  "label": "高"
+                }
+              ]
+            },
+            {
+              "key": "replySkip",
+              "title": "遇到不该回的情况",
+              "type": "select",
+              "default": "smart",
+              "options": [
+                {
+                  "value": "smart",
+                  "label": "智能判断（对方情绪激动或问到敏感问题时不回，留给你）"
+                },
+                {
+                  "value": "force",
+                  "label": "强制回复（不管情况都直接回）"
+                }
+              ]
+            }
+          ]
+        }
+      ]
     },
-    "nav": [{ "id": "self-analysis", "label": "自我剖析", "page": "ui/index.html", "icon": "self" }]
+    "nav": [
+      {
+        "id": "self-analysis",
+        "label": "自我剖析",
+        "page": "ui/index.html",
+        "icon": "self"
+      }
+    ]
   }
 }

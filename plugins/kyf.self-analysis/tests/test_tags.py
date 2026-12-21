@@ -1,7 +1,6 @@
 """本人标签 analysis, synthetic chats (private and group) and a rule-based fake model only.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import sqlite3
 import sys
@@ -356,7 +355,6 @@ class TagTests(unittest.TestCase):
         self.assertIsNone(self.tag(status, "咖啡"))
 
     def test_review_can_remove_or_downgrade_quoted_jokes_hearsay_denial_and_uncertainty(self):
-        # These structured responses exercise review/storage policy, not a fake model's semantic accuracy.
         rows = [message(1, "self", "是朋友喜欢篮球，不是我"),
                 message(2, "self", "说我喜欢象棋是开玩笑的"),
                 message(3, "self", "我不喜欢咖啡"), message(4, "self", "我不清楚自己喜不喜欢游戏")]
@@ -458,6 +456,17 @@ class TagTests(unittest.TestCase):
         self.assertEqual(len(bounded[0]["context"].splitlines()), 6)
         self.assertEqual(len(bounded[0]["followup"].splitlines()), 2)
         self.assertTrue(all(len(line.split("：", 1)[-1]) <= 240 for line in bounded[0]["context"].splitlines()))
+
+    def test_ai_sent_messages_are_neither_candidates_nor_context(self):
+        rows = [message(1, "other", "你喜欢篮球吗"), message(2, "self", "我超爱篮球，天天打", autoReply=True),
+                message(3, "other", "那周末一起打"), message(4, "self", "我真的喜欢游泳"),
+                message(5, "self", "我也喜欢跑步，每周都跑", autoReply=True), message(6, "other", "厉害")]
+        found, carry = candidates(rows, [], "friend-a", False)
+        self.assertEqual([row["text"] for row in found], ["我真的喜欢游泳"])
+        self.assertNotIn("篮球", found[0]["context"] + found[0]["followup"])
+        self.assertIn("那周末一起打", found[0]["context"], "the friend's later words remain context")
+        self.assertNotIn("跑步", found[0]["followup"], "the AI message ends the following context")
+        self.assertFalse(any("篮球" in line["line"] or "跑步" in line["line"] for line in carry))
 
     def test_merging_synonyms_counts_each_message_once(self):
         self.core.live = {"friend-a": [message(1, "self", "我喜欢篮球，也喜欢打篮球")]}

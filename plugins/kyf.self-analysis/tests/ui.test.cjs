@@ -70,7 +70,8 @@ function environment(options = {}) {
     events[name] = earlier ? event => { earlier(event); return handler(event); } : handler;
   } };
   const Clock = options.now === undefined ? Date : class extends Date { static now() { return options.now; } };
-  vm.runInNewContext(charts + "\n" + timeline + "\n" + source, { window, document, Date: Clock, innerWidth: 800, innerHeight: 600, setTimeout: handler => { const id = ++timerId; timers.set(id, handler); return id; }, clearTimeout: id => timers.delete(id) });
+  vm.runInNewContext(charts + "\n" + timeline + "\n" + source, { window, document, Date: Clock, innerWidth: 800, innerHeight: 600,
+    setInterval: callback => { env.poll = callback; return 1; }, clearInterval: () => { env.poll = null; }, getComputedStyle: () => ({ getPropertyValue: () => "#07c160 #576b95" }), setTimeout: handler => { const id = ++timerId; timers.set(id, handler); return id; }, clearTimeout: id => timers.delete(id) });
   const find = (item, id) => item.id === id ? item : item.children.map(child => find(child, id)).find(Boolean);
   env.get = id => elements.get(id) || [...elements.values()].map(item => find(item, id)).find(Boolean);
   env.click = async id => { const item = env.get(id); assert.equal(item.disabled, false, id + " must be enabled"); for (const callback of item.listeners.click || []) callback({}); await settle(); };
@@ -79,7 +80,7 @@ function environment(options = {}) {
   env.check = async (key, checked) => { const item = env.get("analysisOutput-" + key); assert.equal(item.disabled, false); item.checked = checked; for (const callback of item.listeners.change || []) callback({}); await settle(); };
   env.context = async next => { context = { ...context, ...next }; env.listener({ type: "context", context }); await settle(); };
   env.shown = async () => { env.listener({ type: "event", event: { type: "shown" } }); await settle(); };
-  env.fireTimers = async () => { const batch = [...timers.values()]; timers.clear(); for (const callback of batch) callback(); await settle(); };
+  env.changed = async () => { env.listener({ type: "event", event: { type: "state-changed" } }); await settle(); };
   return env;
 }
 const text = node => node.textContent + node.children.map(text).join("");
@@ -338,7 +339,7 @@ test("seven tabs have one selected panel, roving focus and preserve the current 
       assert.equal(env.get("tab-" + candidate).tabIndex, candidate === target ? 0 : -1);
     }
   }
-  assert.deepEqual(env.calls.map(call => call.method), ["self.status", "self.analysisStatus", "self.analysisSettings", "self.draftStatus", "self.tags", "self.exclusions"], "opening result tabs only reads their saved data");
+  assert.deepEqual(env.calls.map(call => call.method), ["self.status", "self.analysisStatus", "self.analysisSettings", "self.draftStatus", "self.trialFriends", "self.tags", "self.trialFriends", "self.trialFriends", "self.exclusions"], "opening result tabs only reads their saved data");
   assert.equal(env.hostCalls.some(call => call.method === "self-profile.save"), false);
 });
 
@@ -385,7 +386,8 @@ test("opening only reads saved results, and one top-level action starts every an
   assert.equal(env.get("search").disabled, false); assert.equal(env.get("trialSend").disabled, false);
   assert.equal(env.get("analysisSteps").children[0].children[0].textContent, "表达知识库");
   assert.equal(env.calls.some(call => ["self.build", "self.draft", "self.tagsAnalyze"].includes(call.method)), false);
-  for (const id of ["draftProfile", "tagsRun", "tagsStart", "pauseDraft"]) assert.equal(env.get(id).hidden, true, id + " has no duplicate visible entry");
+  for (const id of ["draftProfile", "tagsRun", "tagsStart"]) assert.equal(html.includes(`id="${id}"`), false, id + " is removed");
+  assert.equal(env.get("pauseDraft").hidden, true);
 });
 
 test("self-profile can be edited without a contact, source connection, or model", async () => {
@@ -408,7 +410,9 @@ test("profile conflicts preserve the draft and explicitly load the new version f
   assert.equal(env.get("background").value, "我的合并草稿"); assert.match(env.get("profileError").textContent, /草稿已保留/);
   await env.click("reloadProfile");
   assert.equal(env.get("background").value, "我的合并草稿"); assert.equal(env.get("latestBackground").textContent, "另一窗口的新背景");
-  assert.equal(env.get("latestProfile").hidden, false); await env.click("saveProfile");
+  assert.equal(env.get("latestProfile").hidden, false); assert.equal(env.get("latestProfile").open || false, false);
+  env.get("latestProfile").open = true;
+  await env.click("saveProfile");
   assert.equal(env.get("latestProfile").hidden, true); assert.equal(env.get("saveProfile").disabled, true);
 });
 test("unified analysis keeps unsaved profile edits and delivers an explicit replacement draft once", async () => {
@@ -425,7 +429,8 @@ test("unified analysis keeps unsaved profile edits and delivers an explicit repl
   await env.click("useDraftStyle"); assert.equal(env.get("style").value, "AI 表达");
   await env.click("closeDraft"); await env.shown();
   assert.equal(env.get("draftPanel").hidden, true, "polling the same finished result does not reopen a dismissed draft");
-  assert.equal(env.get("background").value, "手写但未保存"); assert.equal(env.get("draftCoverage").hidden, false);
+  assert.equal(env.get("background").value, "手写但未保存"); assert.equal(env.get("analysisCoverage").hidden, false);
+  assert.equal(env.get("analysisCoverageText").textContent, "本人文字 18 条，已全部分析", "coverage lives in the progress panel");
 });
 
 test("unified start failures stay readable and a late response cannot populate another account", async () => {
@@ -470,8 +475,29 @@ test("reopening follows the unified run, pausing saves its steps and continuing 
   assert.equal(env.get("analysisProgress").hidden, true); assert.equal(env.get("analysisProgress").value, undefined);
   await env.click("analysisPause"); assert.equal(env.get("analysisRun").textContent, "继续分析");
   await env.click("analysisRun"); assert.equal(env.calls.filter(call => call.method === "self.analyze").length, 1);
-  run = { ...run, state: "done", steps: run.steps.map(step => ({ ...step, state: "done" })) }; await env.fireTimers();
-  assert.equal(env.get("analysisRun").textContent, "更新分析"); assert.equal(env.get("analysisPause").hidden, true);
+  run = { ...run, state: "done", steps: run.steps.map(step => ({ ...step, state: "done" })) }; await env.changed();
+  assert.equal(env.get("analysisRun").textContent, "立即更新"); assert.equal(env.get("analysisPause").hidden, true);
+});
+
+test("a running analysis does not reload every result view on each progress event", async () => {
+  let run = analysisStatus("running", [{ key: "evidence", title: "提取分析依据", state: "done" },
+    { key: "timeline-extract", title: "提取时间线", state: "running", done: 10, total: 100 }]);
+  const env = environment({ rpc(method, params, scope) {
+    if (method === "self.analysisStatus") return run;
+    return status(scope.account);
+  } }); await settle();
+  const views = () => env.calls.filter(call => ["self.tags", "self.persona", "self.values", "self.periods", "self.worldview"].includes(call.method)).length;
+  const first = views();
+  assert.ok(first > 0, "the first read loads the saved views");
+  await env.changed(); await env.changed(); await env.changed();
+  assert.equal(views(), first, "progress events with unchanged step states reload nothing");
+  run = { ...run, steps: run.steps.map(step => ({ ...step, state: "done" })) }; await env.changed();
+  const second = views();
+  assert.ok(second > first, "a step that finishes reloads the views once");
+  run = { ...run, steps: run.steps.map(step => ({ ...step, done: 20 })) }; await env.changed();
+  assert.equal(views(), second, "a counter that only moves reloads nothing");
+  run = { ...run, state: "done" }; await env.changed();
+  assert.ok(views() > second, "the run ending reloads the views");
 });
 
 test("completed profile analysis retains exact gaps and never exposes unknown gap details", async () => {
@@ -481,30 +507,29 @@ test("completed profile analysis retains exact gaps and never exposes unknown ga
     return status(scope.account);
   } });
   await settle();
-  assert.match(env.get("draftCoverageTitle").textContent, /已完成可读部分/);
-  assert.match(env.get("draftModelCoverage").textContent, /17 \/ 17.*20 \/ 20/);
-  assert.match(env.get("draftBatchCoverage").textContent, /7 批/);
-  assert.match(env.get("draftGaps").textContent, /2.*历史文件|历史文件.*2/);
-  assert.match(env.get("draftGaps").textContent, /1 个聊天未能读取/);
-  assert.doesNotMatch(env.get("draftGaps").textContent, /PRIVATE|person/);
+  assert.equal(env.get("analysisCoverageText").textContent, "本人文字 17 条，已全部分析");
+  assert.match(env.get("analysisGaps").textContent, /2.*历史文件|历史文件.*2/);
+  assert.match(env.get("analysisGaps").textContent, /1 个聊天未能读取/);
+  assert.doesNotMatch(env.get("analysisGaps").textContent, /PRIVATE|person/);
+  assert.doesNotMatch(text(env.get("analysisCoverage")), /批|非文字/, "bookkeeping is not shown");
   env.input("background", ""); await env.shown();
   assert.equal(env.get("background").value, "", "showing a completed job again cannot refill a field the user cleared");
-  assert.equal(env.get("draftCoverage").hidden, false);
+  assert.equal(env.get("analysisCoverage").hidden, false);
 });
 
-test("profile coverage separates cached analysis from this run and tolerates older status payloads", async () => {
-  const base = { conversations: 10, readConversations: 10, messagesRead: 700, ownMessages: 120, privateMessages: 90, groupMessages: 30, analyzedMessages: 120, catalogComplete: true };
-  for (const metrics of [{ reusedMessages: 117, newlyAnalyzedMessages: 3 }, { reusedMessages: 120, newlyAnalyzedMessages: 0 }, {}, { reusedMessages: -1, newlyAnalyzedMessages: 2 }]) {
+test("profile coverage reports what is still unanalysed and tolerates older status payloads", async () => {
+  const base = { conversations: 10, readConversations: 10, messagesRead: 700, ownMessages: 120, privateMessages: 90, groupMessages: 30, catalogComplete: true };
+  for (const [metrics, expected] of [[{ analyzedMessages: 120 }, "本人文字 120 条，已全部分析"],
+    [{ analyzedMessages: 100, totalParts: 8, analyzedParts: 3 }, "本人文字已分析 100 / 120 条，长消息分段 3 / 8"],
+    [{ analyzedMessages: 120, reusedMessages: 117, newlyAnalyzedMessages: 3 }, "本人文字 120 条，已全部分析"],
+    [{ analyzedMessages: 999 }, "本人文字 120 条，已全部分析"]]) {
     const env = environment({ rpc(method, params, scope) {
         if (method === "self.draftStatus") return { id: "cached", state: "done", depth: "deep", coverage: { ...base, ...metrics }, result: { background: "合成背景", style: "" } };
       return status(scope.account);
     } });
     await settle();
-    assert.equal(env.get("draftCoverageTitle").textContent, "本地可读文字已分析完成");
-    assert.match(env.get("draftReadCoverage").textContent, /本地累计已读取 10 \/ 10.*保存 120 条本人文字/);
-    assert.match(env.get("draftModelCoverage").textContent, /累计已分析 120 \/ 120/);
-    if (metrics.reusedMessages >= 0) assert.match(env.get("draftModelCoverage").textContent, new RegExp(`复用已有分析 ${metrics.reusedMessages} 条，本轮新分析 ${metrics.newlyAnalyzedMessages} 条`));
-    else assert.doesNotMatch(env.get("draftModelCoverage").textContent, /复用已有分析|本轮新分析/);
+    assert.equal(env.get("analysisCoverageText").textContent, expected);
+    assert.equal(env.get("analysisGaps").hidden, true);
     assert.equal(env.calls.some(call => call.method === "self.draft"), false);
   }
 });
@@ -545,16 +570,15 @@ test("a late status response cannot populate a newly selected account", async ()
   old.resolve(status("account-a", { coverage: { sampleCount: 999 } })); await settle();
   assert.equal(env.get("sampleCount").textContent, "1"); assert.match(env.get("account").textContent, /account-b/);
 });
-test("every hidden compatibility start routes through the unified endpoint", async () => {
+test("only the top-level entry starts unified analysis", async () => {
   const env = environment({ rpc(method, params, scope) {
     if (method === "self.analyze") return analysisStatus("done");
     if (method === "self.analysisPause") return analysisStatus("paused");
     return status(scope.account, { coverage: { sampleCount: 4 } });
   } }); await settle(); await env.click("tab-tags");
-  for (const id of ["draftProfile", "tagsRun", "tagsStart"]) {
-    for (const callback of env.get(id).listeners.click) callback({}); await settle();
-  }
-  assert.equal(env.calls.filter(call => call.method === "self.analyze").length, 3);
+  for (const id of ["draftProfile", "tagsRun", "tagsStart"]) assert.equal(html.includes(`id="${id}"`), false);
+  await env.click("analysisRun");
+  assert.equal(env.calls.filter(call => call.method === "self.analyze").length, 1);
   assert.equal(env.calls.some(call => ["self.build", "self.resume", "self.draft", "self.tagsAnalyze"].includes(call.method)), false);
 });
 
@@ -590,9 +614,10 @@ test("the trial chat sends the conversation as the friend, follows the job and s
   assert.equal(env.get("chatEmpty").hidden, false); assert.equal(env.get("clearTrial").disabled, true);
   env.get("trialInput").value = "  周末一起吃饭吗  "; await env.click("trialSend");
   assert.deepEqual(env.calls.find(call => call.method === "self.reply").params, { messages: [{ from: "friend", text: "周末一起吃饭吗" }] });
-  assert.equal(env.get("trialInput").value, ""); assert.equal(env.get("trialSend").disabled, true);
+  assert.equal(env.get("trialInput").value, ""); assert.equal(env.get("trialSend").disabled, false, "the friend can keep writing");
   assert.deepEqual(bubbles(env), [["friend", "周末一起吃饭吗"], ["me", "正在输入…"]]);
-  await env.fireTimers(); await env.fireTimers();
+  assert.equal(env.timers.size, 0);
+  await env.changed();
   assert.deepEqual(bubbles(env), [["friend", "周末一起吃饭吗"], ["me", "好呀", "周六中午？"]]);
   assert.equal(env.get("chatEmpty").hidden, true); assert.equal(env.get("trialSend").disabled, false);
   assert.equal(env.get("samples").children.length, 1); assert.equal(env.get("searchMessage").textContent, "这条回复参考了 1 条历史回复");
@@ -614,22 +639,66 @@ test("a reply of more than three bubbles shows every bubble", async () => {
   env.get("trialInput").value = "在吗"; await env.click("trialSend");
   assert.deepEqual(bubbles(env), [["friend", "在吗"], ["me", "一", "二", "三", "四", "五", "六"]]);
 });
-test("a multi-line friend input is sent as several consecutive friend turns", async () => {
+test("one send is one friend message and messages sent while replying get their own reply", async () => {
+  const replies = []; let written = false;
   const env = environment({ modelStatus: () => ({ configured: true }), rpc(method, params, scope) {
-    if (method === "self.reply") return { id: "r1", state: "done", result: { messages: ["嗯"] }, sources: [] };
+    if (method === "self.reply") { replies.push(plain(params.messages).map(turn => turn.from + ":" + turn.text)); return replies.length === 1 ? { id: "r1", state: "running" } : { id: "r2", state: "done", result: { messages: ["好"] }, sources: [] }; }
+    if (method === "self.replyStatus") return written ? { id: "r1", state: "done", result: { messages: ["在"] }, sources: [] } : { id: "r1", state: "running" };
     return status(scope.account, { build: { state: "complete" }, coverage: { sampleCount: 2 } });
   } }); await settle(); await env.click("tab-trial");
   env.get("trialInput").value = "在吗\n\n最近怎么样   \n"; await env.click("trialSend");
-  assert.deepEqual(env.calls.find(call => call.method === "self.reply").params,
-                   { messages: [{ from: "friend", text: "在吗" }, { from: "friend", text: "最近怎么样" }] });
-  assert.deepEqual(bubbles(env), [["friend", "在吗", "最近怎么样"], ["me", "嗯"]]);
+  assert.deepEqual(replies, [["friend:在吗\n\n最近怎么样"]], "line breaks stay inside one message");
+  env.get("trialInput").value = "周末有空吗"; await env.click("trialSend");
+  assert.equal(replies.length, 1, "no second request while the first reply is being written");
+  assert.deepEqual(bubbles(env), [["friend", "在吗\n\n最近怎么样", "周末有空吗"], ["me", "正在输入…"]]);
+  written = true; await env.changed();
+  assert.deepEqual(replies[1], ["friend:在吗\n\n最近怎么样", "friend:周末有空吗", "me:在"]);
+  assert.deepEqual(bubbles(env), [["friend", "在吗\n\n最近怎么样", "周末有空吗"], ["me", "在", "好"]]);
   assert.equal(env.get("trialInput").value, "");
+});
+test("stickers are picked from the composer's 表情 button", async () => {
+  const env = environment(); await settle();
+  assert.equal(html.includes("<details class=\"trial-stickers\""), false);
+  assert.equal(env.get("trialStickerPanel").hidden, true);
+  await env.click("trialStickerToggle");
+  assert.equal(env.get("trialStickerPanel").hidden, false); assert.equal(env.get("trialStickerToggle").attributes["aria-expanded"], "true");
+  await env.click("trialStickerToggle"); assert.equal(env.get("trialStickerPanel").hidden, true);
+});
+test("a restarting plugin is not reported as disabled and the page recovers by itself", async () => {
+  let down = true;
+  const env = environment({ rpc(method, params, scope) {
+    if (down) throw Object.assign(new Error("插件未运行"), { code: "plugin-unavailable" });
+    if (method === "self.analysisStatus") return analysisStatus("running", [{ key: "history", title: "同步聊天记录", state: "running" }]);
+    return status(scope.account);
+  } }); await settle();
+  assert.match(env.get("error").textContent, /正在重新启动/); assert.doesNotMatch(env.get("error").textContent, /尚未启用/);
+  assert.equal(env.get("account").textContent, "当前账号：account-a");
+  assert.equal(env.timers.size, 1, "one retry is scheduled");
+  down = false;
+  const [[id, retry]] = env.timers; env.timers.delete(id); retry(); await settle();
+  assert.equal(env.get("error").hidden, true); assert.equal(env.get("analysisMessage").textContent.startsWith("同步聊天记录"), true);
+  assert.equal(env.timers.size, 0);
+});
+test("while nothing runs, every analysis item can be run on its own from the progress panel", async () => {
+  const env = environment({ rpc(method, params, scope) {
+    if (method === "self.analysisStatus") return analysisStatus("done", [
+      { key: "history", title: "同步聊天记录", state: "done" }, { key: "profile", title: "本人资料", state: "done" },
+      { key: "periods", title: "性格时间线", state: "skipped" }], { outputs: ["profile"] });
+    if (method === "self.analysisResume") return analysisStatus("running", [{ key: "periods", title: "性格时间线", state: "running" }], { outputs: ["periods"] });
+    return status(scope.account);
+  } }); await settle();
+  const steps = env.get("analysisSteps").children;
+  assert.deepEqual(steps.map(item => item.children[0].textContent), ["同步聊天记录", "本人资料", "性格时间线"]);
+  assert.equal(steps[0].children.length, 2, "a shared preparation step has no button of its own");
+  await env.click("analysisStepRun-periods");
+  assert.deepEqual(env.calls.find(call => call.method === "self.analysisResume").params.output, "periods");
+  assert.equal(env.get("analysisPause").hidden, false);
 });
 test("trial failures stay in the chat, a missing model shows the settings hint, and an account switch drops a pending reply", async () => {
   let reply = () => { throw Object.assign(new Error("尚未配置回复模型，请先在模型设置中配置"), { code: "api-not-configured" }); };
   const env = environment({ modelStatus: () => ({ configured: null }), rpc(method, params, scope) {
     if (method === "self.reply") return reply();
-    if (method === "self.replyStatus") return { id: "r9", state: "done", result: { messages: ["不该出现在乙账号"] } };
+    if (method === "self.replyStatus") return { id: "r9", state: "running" };
     return status(scope.account, { build: { state: "complete" }, coverage: { sampleCount: 2 } });
   } }); await settle(); await env.click("tab-trial");
   assert.equal(env.get("modelHint").hidden, true);
@@ -643,8 +712,8 @@ test("trial failures stay in the chat, a missing model shows the settings hint, 
   reply = () => ({ id: "r9", state: "running" });
   env.get("trialInput").value = "最后一条"; await env.click("trialSend");
   await env.context({ account: "account-b", user: "" }); assert.equal(env.timers.size, 0);
-  await env.fireTimers(); assert.deepEqual(bubbles(env), []);
-  assert.equal(env.calls.filter(call => call.method === "self.replyStatus").length, 0);
+  await env.changed(); assert.deepEqual(bubbles(env), []);
+  assert.equal(env.calls.filter(call => call.method === "self.replyStatus").length, 1);
 });
 test("no-sample and disabled-plugin states remain truthful and do not start import loops", async () => {
   const empty = environment({ rpc: (method, params, scope) => status(scope.account, { build: { state: "complete" }, coverage: { complete: true } }) }); await settle();
@@ -692,7 +761,7 @@ test("model configuration is re-read on showing the window or opening 聊天试�
   await settle(); assert.equal(env.get("modelHint").hidden, true);
   await env.shown(); assert.equal(env.get("modelHint").hidden, false);
   old.resolve({ configured: true }); await settle(); assert.equal(env.get("modelHint").hidden, false);
-  await env.fireTimers(); assert.equal(reads, 2, "build progress polling does not read or test a model connection");
+  await env.changed(); assert.equal(reads, 2, "build progress notifications do not read or test a model connection");
   await env.click("tab-trial"); assert.equal(reads, 3);
 });
 test("a pending pause shows saved-batch progress before ordinary running text", async () => {
@@ -727,9 +796,20 @@ test("unified progress refreshes library counts while leaving existing samples u
     if (method === "self.analysisStatus") return run;
     return status(scope.account, { build: { state: "complete", processedConversations: 7, totalConversations: 7 }, coverage: { sampleCount: count } });
   } }); await settle(); assert.equal(env.get("sampleCount").textContent, "3"); assert.equal(env.get("search").disabled, false);
-  count = 8; run = analysisStatus("done", [{ title: "表达知识库", state: "done" }]); await env.fireTimers();
+  count = 8; run = analysisStatus("done", [{ title: "表达知识库", state: "done" }]); await env.changed();
   assert.equal(env.get("sampleCount").textContent, "8"); assert.equal(env.get("processedCount").textContent, "7");
-  assert.equal(env.get("analysisRun").textContent, "更新分析");
+  assert.equal(env.get("analysisRun").textContent, "立即更新");
+});
+
+test("build metrics stay folded as technical status while progress and failures remain visible", async () => {
+  const env = environment(); await settle(); await env.click("tab-build");
+  const details = env.get("buildTechnical");
+  assert.equal(details.open || false, false);
+  assert.match(html, /<summary>技术状态<\/summary>/);
+  assert.equal(env.get("buildState").textContent, "尚未建立");
+  details.open = true;
+  assert.equal(env.get("conversationCount").textContent, "0");
+  assert.equal(env.get("sampleCount").textContent, "0");
 });
 
 test("model or local-work failures appear per step without presenting successful steps as failed", async () => {
@@ -740,7 +820,8 @@ test("model or local-work failures appear per step without presenting successful
       { key: "persona", title: "性格分析", state: "skipped", detail: "等待模型配置" }]);
     return status(scope.account);
   } }); await settle();
-  assert.deepEqual(env.get("analysisSteps").children.map(item => item.children[1].textContent), ["完成", "未完成"], "a skipped step never runs, so it is not listed");
+  assert.deepEqual(env.get("analysisSteps").children.map(item => item.children[1].textContent), ["完成", "未完成", ""], "an item left out of the run has no state");
+  assert.deepEqual(env.get("analysisSteps").children.map(item => item.children[2]?.textContent), ["运行", "继续", "运行"], "every item can be run on its own while nothing runs");
   assert.equal(env.get("analysisProgress").hidden, true); assert.equal(env.get("analysisProgress").value, undefined);
   assert.match(env.get("analysisMessage").textContent, /部分步骤未完成/);
 });
@@ -841,7 +922,7 @@ test("unknown download totals and inconsistent readiness cannot claim semantic c
   const env = environment({ rpc: () => value }); await settle();
   assert.equal(env.get("downloadProgress").value, undefined); assert.match(env.get("downloadMessage").textContent, /5\.0 MB，总量待确认/);
   value = { ...value, embedding: { state: "future-state", ready: true, indexState: "ready" }, retrieval: { mode: "hybrid", semanticReady: true, indexedSamples: 2, pendingSamples: 0, totalSamples: 2 } };
-  await env.fireTimers();
+  await env.changed();
   assert.equal(env.get("semanticState").textContent, "待检查"); assert.equal(env.get("buildState").textContent, "历史已整理");
   assert.equal(env.get("downloadProgress").hidden, true);
 });
@@ -880,9 +961,9 @@ test("the 标签 tab reads unified results, follows their progress and keeps cat
       tagStatus({ state: "complete" }, [tagItem("篮球", "运动健身", "confirmed"), tagItem("跑步", "运动健身", "possible", { relation: "occasional", mentions: 1 }), tagItem("象棋", "游戏棋牌")]);
     return status(scope.account);
   } }); await settle(); await env.click("tab-tags");
-  assert.equal(env.get("tagsRun").hidden, true); assert.equal(env.get("tagsStart").hidden, true);
+  assert.equal(html.includes('id="tagsRun"'), false); assert.equal(html.includes('id="tagsStart"'), false);
   await env.click("analysisRun"); assert.equal(env.get("tagsMessage").textContent, "正在提取标签 40 / 120");
-  done = true; await env.fireTimers();
+  done = true; await env.changed();
   assert.deepEqual(env.get("tagList").children.map(group => group.children[0].textContent), ["运动健身", "游戏棋牌"]);
   assert.deepEqual(chips(env).map(item => [item.textContent, item.className, text(item).slice(item.textContent.length)]),
     [["篮球", "chip confirmed", "明确兴趣3 条"], ["跑步", "chip possible", "偶尔参与1 条"], ["象棋", "chip strong", "明确兴趣3 条"]]);
@@ -990,9 +1071,14 @@ const cardTitle = card => card.children[0].children[0].textContent;
 const byClass = (item, name) => item.className.split(" ").includes(name) ? item : item.children.map(child => byClass(child, name)).find(Boolean);
 async function openEditor(env, kind, key) { await env.click(kind + "-edit-" + key); }
 function editor(env, kind, key) { const manual = byClass(env.get(kind + "-" + key), "persona-manual"); return { input: manual.children[0], save: manual.children[1].children[0], cancel: manual.children[1].children[1] }; }
-const chartTitles = (env, id) => env.get(id).children[0].children.map(card => card.children[0].children[0].textContent);
+const chartTitles = (env, id) => env.get(id).children[0].children.filter(card => card.className.split(" ").includes("kpc-card"))
+  .map(card => card.children[0].children[0].textContent);
+function findChartCard(root, title) {
+  return root.children.map(child => child.className.split(" ").includes("kpc-card") && child.children[0].children[0].textContent === title
+    ? child : findChartCard(child, title)).find(Boolean);
+}
 async function openChart(env, id, title) {
-  const card = env.get(id).children[0].children.find(item => item.children[0].children[0].textContent === title);
+  const card = findChartCard(env.get(id).children[0], title);
   for (const callback of card.listeners.click) callback({}); await settle();
 }
 const dimension = (value, key) => value.dimensions.find(item => item.key === key);
@@ -1008,6 +1094,12 @@ test("性格分析 charts the Big Five as MBTI scales and opens self-report, inf
   const env = environment({ rpc(method, params, scope) { if (method === "self.persona") return persona; return status(scope.account); } });
   await settle(); await env.click("tab-persona");
   assert.deepEqual(chartTitles(env, "personaCharts"), ["MBTI", "依恋类型"]);
+  const folded = env.get("personaCharts").children[0].children.filter(item => item.className.split(" ").includes("kpc-disclosure"));
+  assert.deepEqual(folded.map(item => [item.children[0].textContent, !!item.open]), [["更多性格", false], ["大五细分", false]]);
+  await openChart(env, "personaCharts", "认知与动机");
+  const opened = env.get("personaCharts").children[0].children.filter(item => item.className.split(" ").includes("kpc-disclosure"));
+  assert.equal(opened[0].open, true, "the selected group opens without adding permanent cards");
+  assert.equal(!!opened[1].open, false, "the other group stays folded");
   assert.equal(env.get("personaList").children.length, 0, "dimensions open from their chart");
   assert.doesNotMatch(text(env.get("personaCharts")), /I\?\?\?/,
     "a partly known scale is not a type; the differing self-report stays in its own card");
@@ -1154,10 +1246,10 @@ test("analysis shows actual per-stage counts and uses only the current known den
   assert.equal(env.get("analysisProgress").hidden, false); assert.equal(env.get("analysisProgress").max, 120); assert.equal(env.get("analysisProgress").value, 24);
   assert.equal(env.get("analysisProgress").attributes["aria-label"], "本人资料进度");
   run = { ...run, steps: [{ key: "profile", title: "本人资料", state: "running", done: 30, unit: "messages" }] };
-  await env.fireTimers();
+  await env.changed();
   assert.match(text(env.get("analysisSteps")), /已处理 30 条/); assert.equal(env.get("analysisProgress").hidden, true); assert.equal(env.get("analysisProgress").value, undefined);
   run = { ...run, steps: [{ key: "profile", title: "本人资料", state: "running", done: 50, total: 40, unit: "messages" }] };
-  await env.fireTimers();
+  await env.changed();
   assert.match(text(env.get("analysisSteps")), /已处理 50 条/); assert.doesNotMatch(text(env.get("analysisSteps")), /50 \/ 40/); assert.equal(env.get("analysisProgress").hidden, true);
 });
 test("analysis timing shows observed phase ETA and actual model requests without exposing internal stage names", async () => {
@@ -1175,7 +1267,7 @@ test("analysis timing shows observed phase ETA and actual model requests without
   for (const eta of [undefined, { scope: "phase", lowMs: 1000, highMs: 2000, basis: "guessed" },
     { scope: "whole-run", lowMs: 1000, highMs: 2000, basis: "observed" },
     { scope: "phase", lowMs: 2000, highMs: 1000, basis: "observed" }]) {
-    run = { ...run, eta }; await env.fireTimers();
+    run = { ...run, eta }; await env.changed();
     assert.equal(env.get("analysisMessage").textContent, "本人资料 · 已用时 2分5秒", "unmeasured or invalid remaining time stays out of the UI");
   }
 });
@@ -1195,13 +1287,13 @@ test("history progress distinguishes this reader's new messages from the current
   assert.match(text(env.get("analysisSteps")), /15 \/ 3473 个聊天/);
   assert.match(tips(env.get("analysisSteps")), /15 \/ 3473 个聊天.*本轮读取 9200 条 · 当前聊天 4800 \/ 10000 条/s);
   assert.doesNotMatch(text(env.get("analysisSteps")) + tips(env.get("analysisSteps")), /累计/);
-  run = { ...run, steps: [{ ...run.steps[0], sourceMessagesRead: 12500, currentChatDone: 8100 }] }; await env.fireTimers();
+  run = { ...run, steps: [{ ...run.steps[0], sourceMessagesRead: 12500, currentChatDone: 8100 }] }; await env.changed();
   assert.match(tips(env.get("analysisSteps")), /本轮读取 12500 条 · 当前聊天 8100 \/ 10000 条/);
-  run = { ...run, steps: [{ ...run.steps[0], sourceMessagesRead: "12500", currentChatDone: 50, currentChatTotal: 40 }] }; await env.fireTimers();
+  run = { ...run, steps: [{ ...run.steps[0], sourceMessagesRead: "12500", currentChatDone: 50, currentChatTotal: 40 }] }; await env.changed();
   assert.doesNotMatch(tips(env.get("analysisSteps")), /本轮读取|当前聊天/);
-  run = { ...run, steps: [{ ...run.steps[0], sourceMessagesRead: 0, currentChatDone: 0, currentChatTotal: 20 }] }; await env.fireTimers();
+  run = { ...run, steps: [{ ...run.steps[0], sourceMessagesRead: 0, currentChatDone: 0, currentChatTotal: 20 }] }; await env.changed();
   assert.match(tips(env.get("analysisSteps")), /本轮读取 0 条 · 当前聊天 0 \/ 20 条/);
-  run = { ...run, steps: [{ ...run.steps[0], sourceMessagesVerified: 500, currentChatDone: 0, currentChatTotal: 0 }] }; await env.fireTimers();
+  run = { ...run, steps: [{ ...run.steps[0], sourceMessagesVerified: 500, currentChatDone: 0, currentChatTotal: 0 }] }; await env.changed();
   assert.match(tips(env.get("analysisSteps")), /本轮读取 0 条 · 已核对 500 条旧记录/);
   assert.doesNotMatch(tips(env.get("analysisSteps")), /当前聊天/);
 });
@@ -1216,7 +1308,7 @@ test("a run-level error shows once in the headline and finished-step details sta
   assert.equal(env.get("analysisMessage").textContent, error); assert.match(env.get("analysisMessage").className, /error-text/);
   assert.equal(text(env.get("analysisSteps")).replace(/继续/g, ""), "同步聊天记录未完成整理表达知识库等待", "only name and state remain besides hover actions");
   assert.match(tips(env.get("analysisSteps").children[0]), /314 \/ 3473 个聊天/);
-  assert.equal(html.includes("analysisCoverage"), false);
+  assert.doesNotMatch(text(env.get("analysisSteps")), /304848/, "the run's own counts stay out of the step list");
 });
 test("parallel semantic indexing keeps its real sample counts while the foreground stage owns the progress bar", async () => {
   const run = analysisStatus("running", [
@@ -1285,7 +1377,7 @@ test("one output pauses and resumes within a running analysis, with in-flight st
   assert.deepEqual(env.calls.find(call => call.method === "self.analysisPause").params, { output: "profile" });
   assert.equal(env.get("analysisStepResume-profile").disabled, true); assert.equal(env.get("analysisStepResume-profile").textContent, "正在暂停…");
   assert.equal(env.get("analysisStepPause-tags").disabled, false);
-  run = { ...run, steps: run.steps.map(step => step.key === "profile" ? { ...step, state: "paused", stopping: false } : step) }; await env.fireTimers();
+  run = { ...run, steps: run.steps.map(step => step.key === "profile" ? { ...step, state: "paused", stopping: false } : step) }; await env.changed();
   assert.match(text(env.get("analysisSteps").children[0]), /已暂停/);
   await env.click("analysisStepResume-profile");
   assert.deepEqual(env.calls.find(call => call.method === "self.analysisResume").params, { output: "profile" });
@@ -1318,7 +1410,7 @@ test("continuing one item shows only that item while it runs and the saved choic
   await env.click("analysisStepResume-profile");
   assert.deepEqual(allOutputs.filter(key => env.get("analysisOutput-" + key).checked), ["profile"]);
   run = analysisStatus("done", [{ key: "profile", title: "本人资料", state: "done" }], { outputs: ["profile"] });
-  await env.fireTimers();
+  await env.changed();
   assert.deepEqual(allOutputs.filter(key => env.get("analysisOutput-" + key).checked), ["profile", "persona"]);
   await env.click("analysisRun");
   assert.deepEqual(env.calls.find(call => call.method === "self.analyze").params.outputs, ["profile", "persona"]);
@@ -1420,9 +1512,9 @@ test("the run progress overlay appears only while work runs, reopens from the st
   assert.equal(env.get("analysisPanel").hidden, false); assert.equal(env.get("analysisStatus").attributes["aria-expanded"], "true");
   assert.deepEqual(env.get("analysisSteps").children.map(item => item.children[0].textContent), ["同步聊天记录"]);
   await env.click("analysisPanelClose"); assert.equal(env.get("analysisPanel").hidden, true); assert.equal(env.get("analysisStatus").focused, true);
-  await env.fireTimers(); assert.equal(env.get("analysisPanel").hidden, true, "polling does not reopen a dismissed overlay");
+  await env.changed(); assert.equal(env.get("analysisPanel").hidden, true, "a revision does not reopen a dismissed overlay");
   await env.click("analysisStatus"); assert.equal(env.get("analysisPanel").hidden, false);
-  run = { ...run, state: "done", steps: run.steps.map(step => step.state === "running" ? { ...step, state: "done" } : step) }; await env.fireTimers();
+  run = { ...run, state: "done", steps: run.steps.map(step => step.state === "running" ? { ...step, state: "done" } : step) }; await env.changed();
   assert.equal(env.get("analysisPanel").hidden, true); assert.equal(env.get("analysisMessage").textContent, "分析完成");
   await env.click("analysisStatus"); assert.equal(env.get("analysisPanel").hidden, false, "a finished run can still be reviewed");
 });
@@ -1492,26 +1584,96 @@ test("性格时间线 draws every half-year, picks the newest and opens one ques
   assert.ok(findAll(env.elements.get("personaPeriods"), "kpc-p-col")[0].className.includes("on"));
 });
 
-test("the general relationship tendency and self-report remain independent of the selected personality period", async () => {
-  const persona = personaStatus();
-  dimension(persona, "att_anx").inference = { position: .3, text: "在这段关系中会反复寻求确认", scope: "某段关系与时期", confidence: "把握较低", evidence: [], counter: [] };
-  dimension(persona, "att_avo").inference = { position: -.2, text: "愿意表达亲近需要", scope: "某段关系与时期", confidence: "把握较低", evidence: [], counter: [] };
-  persona.selfReports.attachment = { text: "焦虑型", evidence: [], counter: [] };
-  const env = environment({ rpc(method, params, scope) {
-    if (method === "self.persona") return persona;
+test("依恋时间线 shares the half-year axis, names the target and saves a new choice", async () => {
+  const factors = value => ({ att_anx: { score: value, low: value - .1, high: value + .1, items: 3, total: 3, chats: 1 }, att_avo: { score: 2.5, low: 2.4, high: 2.6, items: 6, total: 6, chats: 1 } });
+  const bond = () => ({ answers: 54, changes: [{ key: "att_anx", from: "2026H1", to: "2026H2", delta: .6, confirmed: false }], periods: [
+    { id: "2026H1", label: "2026 上半年", passes: 3, items: 9, factors: factors(3.4), letters: ["焦虑"], target: { users: ["a"], names: ["合成对象甲"], confirmed: true } },
+    { id: "2026H2", label: "2026 下半年", passes: 3, items: 9, factors: factors(4), letters: ["焦虑"], target: { users: ["b"], names: ["合成对象乙"], confirmed: false } }] });
+  const env = environment({ rpc: (method, params) => {
     if (method === "self.periods") return periodsValue();
-    return status(scope.account);
+    if (method === "self.attachment" || method === "self.attachmentTarget") return bond();
+    if (method === "self.attachmentCandidates") return { period: params.period, chats: [{ user: "b", name: "合成对象乙", lines: 900, hits: 40 }, { user: "c", name: "合成朋友", lines: 300, hits: 1 }], proposed: [{ user: "b", name: "合成对象乙" }] };
+    return undefined;
   } });
+  await settle();
+  env.elements.get("tab-persona").listeners.click[0]({});
+  await settle(); await settle();
+  const host = env.elements.get("attachmentPeriods");
+  assert.equal(findAll(host, "kpc-p-col").length, 2);
+  assert.equal(findAll(host, "kpc-p-name").map(item => item.textContent).join("|"), "焦虑|回避|类型|对象");
+  assert.deepEqual(findAll(host, "kpc-p-plot").map(item => String(item.className).match(/kpc-tone-\d/)[0]), ["kpc-tone-5", "kpc-tone-6"], "both scales differ from the five personality scales");
+  assert.match(findAll(findAll(host, "kpc-help")[0], "kpc-help-note")[0].children[0].textContent, /类型或对象相同/);
+  assert.equal(env.elements.get("attachmentTarget").textContent, "2026 下半年的对象：合成对象乙（自动认出，待你确认）");
+  assert.equal(env.elements.get("attachmentLine").hidden, true);
+  const strips = findAll(env.elements.get("attachmentPeriods"), "kpc-p-seg");
+  strips[strips.length - 1].listeners.click[0]({});
+  await settle(); await settle();
+  const picker = env.elements.get("attachmentPicker");
+  assert.match(JSON.stringify(picker.children[0].children[0].textContent), /AI 判断：合成对象乙/);
+  const boxes = findAll(picker, "attachment-chat").map(row => row.children[0]);
+  assert.deepEqual(boxes.map(box => box.checked), [true, false], "the current target starts checked");
+  boxes[1].checked = true;
+  findAll(picker, "primary")[0].listeners.click[0]({});
+  await settle(); await settle();
+  assert.deepEqual(plain(env.calls.find(call => call.method === "self.attachmentTarget").params), { period: "2026H2", users: ["b", "c"] });
+  assert.equal(env.elements.get("attachmentPicker").children.length, 0);
+});
+
+test("依恋单轴 retains its score without a fabricated plane point across period changes and draft refreshes", async () => {
+  const factor = score => ({ score, low: score === null ? null : score - .1, high: score === null ? null : score + .1, items: score === null ? 0 : 3, total: 3 });
+  const cases = [["2024H2", null, 3, "complete"], ["2025H1", 2, null, "complete"], ["2025H2", null, null, "insufficient"], ["2026H1", null, null, "no-target"], ["2026H2", 2, 2.5, "complete"]];
+  const periods = cases.map(([id, anxiety, avoidance, status]) => ({ id, label: id, status, factors: { att_anx: factor(anxiety), att_avo: factor(avoidance) },
+    letters: anxiety !== null && avoidance !== null ? ["安全"] : [], target: { users: status === "no-target" ? [] : ["synthetic"], names: status === "no-target" ? [] : ["合成对象"] } }));
+  const env = environment({ rpc: method => method === "self.attachment" ? { months: 6, periods } : method === "self.periods" ? { periods: [] } : undefined });
   await settle(); await env.click("tab-persona");
-  const chart = () => findAll(env.get("personaCharts"), "kpc-card").find(card => findAll(card, "kpc-title").some(title => title.textContent === "依恋类型"));
-  assert.equal(findAll(chart(), "kpc-dot").length, 1);
-  assert.match(env.get("personaChartContext").textContent, /依恋倾向使用全历史资料/);
-  await openChart(env, "personaCharts", "依恋类型");
-  assert.match(text(env.get("personaList")), /反复寻求确认.*愿意表达亲近需要.*焦虑型/s);
-  findAll(env.get("personaPeriods"), "kpc-p-col")[0].listeners.click[0]({}); await settle();
-  assert.equal(findAll(chart(), "kpc-dot").length, 1);
-  assert.match(text(env.get("personaList")), /反复寻求确认.*愿意表达亲近需要.*焦虑型/s);
-  assert.equal(env.calls.some(call => call.method.startsWith("self.attachment")), false);
+  const attachmentCard = () => findAll(env.get("personaCharts"), "kpc-card").find(card => findAll(card, "kpc-title").some(title => title.textContent === "依恋类型"));
+  const select = async index => { findAll(env.get("attachmentPeriods"), "kpc-p-col")[index].listeners.click[0]({}); await settle(); };
+  assert.equal(findAll(attachmentCard(), "kpc-dot").length, 1, "two supported axes retain their point");
+  for (const [index, note, scores] of [[0, "仅回避轴有依据；焦虑轴证据不足", ["—", "3.0"]], [1, "仅焦虑轴有依据；回避轴证据不足", ["2.0", "—"]],
+    [2, "两轴证据不足", ["—", "—"]], [3, "两轴证据不足", ["—", "—"]]]) {
+    await select(index);
+    assert.equal(findAll(attachmentCard(), "kpc-dot").length, 0, "missing evidence cannot become a coordinate at the midpoint");
+    assert.match(text(attachmentCard()), new RegExp(note));
+    assert.deepEqual(findAll(env.get("attachmentPeriods"), "kpc-p-value").map(text), scores);
+    if (index < 2) assert.ok(text(env.get("attachmentPeriodContext")).includes(note));
+    if (index === 2) assert.match(text(env.get("attachmentPeriodContext")), /证据不足/);
+    if (index === 3) assert.match(text(env.get("attachmentPeriodContext")), /未选定亲密关系/);
+  }
+  await select(0);
+  findAll(env.get("attachmentPeriods"), "kpc-p-value")[1].listeners.click[0]({}); await settle();
+  const draft = "period-draft-attachment-2024H2-score:att_avo";
+  env.input(draft, "3.7"); await env.shown();
+  assert.equal(env.get(draft).value, "3.7", "refreshing the single-axis display retains an unsaved correction");
+  await select(4); await select(0);
+  findAll(env.get("attachmentPeriods"), "kpc-p-value")[1].listeners.click[0]({}); await settle();
+  assert.equal(env.get(draft).value, "3.7", "changing periods does not discard that period's draft");
+  assert.equal(findAll(attachmentCard(), "kpc-dot").length, 0);
+  assert.equal(env.calls.some(call => call.method === "self.attachmentEdit"), false);
+});
+
+test("依恋时间线 one period with several partners stacks a chip per name, and a name keeps its tone across periods", async () => {
+  const factors = value => ({ att_anx: { score: value, low: value - .1, high: value + .1, items: 3, total: 3, chats: 1 }, att_avo: { score: 2.5, low: 2.4, high: 2.6, items: 6, total: 6, chats: 1 } });
+  const env = environment({ rpc: (method, params) => {
+    if (method === "self.attachment") return { answers: 54, periods: [
+      { id: "2026H1", label: "2026 上半年", passes: 3, items: 9, factors: factors(3.4), letters: ["焦虑"], target: { users: ["a", "b"], names: ["合成对象甲", "合成对象乙"], confirmed: true } },
+      { id: "2026H2", label: "2026 下半年", passes: 3, items: 9, factors: factors(4), letters: ["焦虑"], target: { users: ["b"], names: ["合成对象乙"], confirmed: false } }] };
+    if (method === "self.attachmentCandidates") return { period: params.period, chats: [{ user: "a", name: "合成对象甲", lines: 900, hits: 40 }, { user: "b", name: "合成对象乙", lines: 800, hits: 30 }], proposed: [{ user: "a", name: "合成对象甲" }, { user: "b", name: "合成对象乙" }] };
+    return undefined;
+  } });
+  await settle();
+  env.elements.get("tab-persona").listeners.click[0]({});
+  await settle(); await settle();
+  const host = env.elements.get("attachmentPeriods");
+  const chips = findAll(host, "kpc-p-chip");
+  assert.deepEqual(chips.map(chip => chip.textContent), ["合成对象甲", "合成对象乙", "合成对象乙"], "every partner of a period is its own chip");
+  const tone = chip => String(chip.className).match(/kpc-tone-\d/)[0];
+  assert.equal(tone(chips[1]), tone(chips[2]), "the same partner keeps its color across periods");
+  assert.notEqual(tone(chips[0]), tone(chips[1]), "two partners of one period differ in color");
+  const stacks = findAll(host, "kpc-p-seg").filter(item => String(item.className).includes("stack"));
+  assert.equal(stacks.length, 2, "each 对象 period renders as chips");
+  stacks[0].listeners.click[0]({});
+  await settle(); await settle();
+  assert.match(JSON.stringify(env.elements.get("attachmentPicker").children[0].children[0].textContent), /2026 上半年/);
 });
 
 const WORLDVIEW_FACTORS = value => Object.fromEntries(["pol_econ", "pol_lib", "val_change", "val_self", "moral_bind"].map(key => [key, { score: value, low: value - .1, high: value + .1, items: 6, total: 6, chats: 4 }]));
@@ -1678,7 +1840,7 @@ test("时间线的字母、自述、分数和题目都能改，改过后显示�
   findAll(detail, "persona-edit")[0].listeners.click[0]({});
   await settle();
   const card = env.elements.get("personaPeriodDetail").children[0];
-  const box = findAll(card, "period-picker")[0];
+  const box = findAll(card, "attachment-picker")[0];
   box.children[1].value = "2";
   findAll(box, "primary")[0].listeners.click[0]({});
   await settle(); await settle();
@@ -1709,33 +1871,6 @@ test("性格时间线 names every year under its own half-years", async () => {
   await settle(); await settle();
   const years = findAll(findAll(env.elements.get("personaPeriods"), "kpc-p-years")[0], "kpc-p-seg");
   assert.deepEqual(years.map(item => [item.textContent, item.style.gridColumn]), [["2025", "1 / 2"], ["2026", "2 / 4"]]);
-});
-
-test("judge evaluation is read on request and keeps the diagnostic denominator visible", async () => {
-  const env = environment({rpc: (method, params, scope) => method === "self.judgeShadow" ? {
-    mode: "shadow", diagnosticThreshold: .5, threshold: null, counts: {total: 8, done: 7, error: 1},
-    engines: [{kind: "timeline", engine: "systemone", positiveWindows: 4, falseNegativeWindows: 1}],
-  } : status(scope.account)});
-  await settle();
-  assert.ok(!env.calls.some(call => call.method === "self.judgeShadow"));
-  await env.click("judgeShadowRefresh");
-  assert.match(env.get("judgeShadowSummary").textContent, /7 \/ 8/);
-  assert.match(env.get("judgeShadowSummary").textContent, /漏判 1 \/ 4/);
-  assert.match(env.get("judgeShadowSummary").textContent, /诊断分界 0.5/);
-  assert.match(env.get("judgeShadowSummary").textContent, /尚未启用跳过/);
-});
-
-test("changing account discards a pending judge evaluation and permits a fresh read", async () => {
-  const reply = deferred();
-  const env = environment({rpc: (method, params, scope) => method === "self.judgeShadow" ? reply.promise : status(scope.account)});
-  await settle();
-  await env.click("judgeShadowRefresh");
-  assert.equal(env.get("judgeShadowRefresh").disabled, true);
-  await env.context({account: "account-b"});
-  assert.equal(env.get("judgeShadowRefresh").disabled, false);
-  reply.resolve({mode: "shadow", counts: {total: 999, done: 999}, engines: []});
-  await settle();
-  assert.equal(env.get("judgeShadowSummary").textContent, "");
 });
 
 test("a pending latest period stays selected and never borrows a historical score or self-report", async () => {
@@ -2043,13 +2178,4 @@ test("timeline errors and legacy view evidence without a snapshot remain explici
   assert.match(text(env.get("valuesPeriodContext")), /分析失败，待重试.*1 期需重试/);
   assert.match(text(env.get("valuesPeriodViews")), /原话 3（已显示 1 条）/);
   assert.equal(findAll(env.get("valuesPeriodViews"), "evidence-more").length, 0, "legacy payloads cannot invent an item or evidence snapshot");
-});
-
-test("judge diagnostics use the returned decision boundary", async () => {
-  const env = environment({ rpc: method => method === "self.judgeShadow" ? {
-    mode: "shadow", diagnosticThreshold: .7, counts: { total: 1, done: 1 }, engines: [],
-  } : undefined });
-  await settle(); await env.click("judgeShadowRefresh");
-  assert.match(text(env.get("judgeShadowSummary")), /诊断分界 0\.7/);
-  assert.doesNotMatch(text(env.get("judgeShadowSummary")), /0\.5/);
 });

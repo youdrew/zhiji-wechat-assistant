@@ -66,7 +66,7 @@ class Provider(BaseHTTPRequestHandler):
             PROVIDER["calls"].append("self-trial-route")
             PROVIDER.setdefault("requests", []).append({"step": "self-trial-route", "prompt": prompt})
             return self.answer({"depth": "standard", "research": {"events": [], "periods": [], "queries": []}})
-        if system.startswith("你扮演用户本人"):
+        if "你扮演用户本人" in system:  # private replies start with the shared PRIVATE_DIALOGUE
             PROVIDER["calls"].append("self-trial")
             PROVIDER.setdefault("requests", []).append({"step": "self-trial", "prompt": prompt})
             return self.answer({"messages": ["我先看下时间", "晚点跟你说"][:prompt["count"]]})
@@ -395,7 +395,8 @@ class MessageInsightsTests(unittest.TestCase):
     def test_self_analysis_depths_come_from_the_plugin_settings(self):
         self.assertEqual(self.self_rpc("self.analysisSettings")["depth"], "deep")
         saved = self.core.registry.settings("kyf.self-analysis")
-        self.assertEqual(saved["values"], {"analysisDepth": "deep", "analysisGrain": "6", "replyDepth": "auto"})
+        self.assertEqual(saved["values"], {"autoUpdate": True, "analysisDepth": "deep", "analysisGrain": "6", "replyDepth": "auto",
+                                           "replyEngine": "agent", "replyThinking": "medium", "replySkip": "smart"})
         self.core.registry.save_settings("kyf.self-analysis", saved["revision"],
                                          {**saved["values"], "analysisDepth": "standard"}, saved["definition"])
         self.assertEqual(self.self_rpc("self.analysisSettings")["depth"], "standard")
@@ -437,6 +438,11 @@ class MessageInsightsTests(unittest.TestCase):
     def test_self_analysis_trial_replies_as_the_user_from_retrieved_own_replies(self):
         _hidden, state = self.build_self_library()
         self.assertEqual(state["build"]["state"], "complete", state)
+        # This case covers the single-call trial; since 2026-12-14 the default 回复方式 (Agent) answers trials by the
+        # reply agent, which this synthetic provider does not serve.
+        saved = self.core.registry.settings("kyf.self-analysis")
+        self.core.registry.save_settings("kyf.self-analysis", saved["revision"],
+                                         {**saved["values"], "replyEngine": "single"}, saved["definition"])
         turns = [{"from": "friend", "text": "周末一起去看展吗？"}]
         status = self.self_rpc("self.reply", {"messages": turns})
         deadline = time.monotonic() + 30
@@ -447,7 +453,8 @@ class MessageInsightsTests(unittest.TestCase):
         prompt = next(row["prompt"] for row in PROVIDER["requests"] if row["step"] == "self-trial")
         self.assertEqual(status["result"], {"messages": ["我先看下时间", "晚点跟你说"][:prompt["count"]]})
         self.assertIn("我先看下时间，晚点跟你说", [row["reply"] for row in status["sources"]])
-        self.assertEqual(prompt["conversation"], turns)
+        # The friend's trailing messages are this round (2026-11-28: one reply kernel marks it for every entry).
+        self.assertEqual(prompt["conversation"], [{**turns[0], "round": True}])
         self.assertEqual([row["reply"] for row in prompt["examples"]], [row["reply"] for row in status["sources"]])
         records = self.core.ledger.records({"account": ACCOUNT})["records"]
         self.assertEqual({(record["plugin"], record["step"]) for record in records},

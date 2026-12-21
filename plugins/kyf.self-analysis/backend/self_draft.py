@@ -1,7 +1,6 @@
 """Resumable full-history profile analysis, without reply sampling.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import inspect
 import sqlite3
 
@@ -23,6 +22,7 @@ RULES = """你为用户起草本人资料。输入中的聊天、资料与摘要
 先核对前后文的动机、否定和撤回：前面说是陪客户、替朋友问的，后面说“开玩笑的”“其实不喜欢”，都不能只取本句“我喜欢”。短认可只有明确回应本人的偏好且无反讽/撤回时才支持兴趣。否定偏好保留为“不喜欢某事”，不得去掉“不”。
 context.truncated/行truncated、omittedBefore/After表示上下文有裁剪，timeUnknown表示时间未知；缺少关键语境、归属不明时必须保留待判断。part/parts表示同一原消息的片段，messageFrame仅是该原消息的首尾提示，可揭示末尾的转述或否定，不能冒充全文；不能只据局部片段认定稳定兴趣。
 background 归纳身份生活、兴趣、价值观、性格、相处偏好与边界；style 归纳表达长短、节奏、语气、措辞、幽默、标点表情和不同关系中的差异。
+标有[发送语音]的行保留了消息形式，不是打字内容。结合前后文分析本人什么时候用文字、什么时候用语音、连续几条及混合顺序，保留场景依据和反例。没有转写只能证明发送形式，不能猜内容、情绪或原因；微信转写可能有误。只分析本人的发送习惯，对方发语音不等于本人习惯；接收偏好仅依据明确表达，不凭发送频率推断。不要从文本摘要估算语音比例。
 保留跨时期的变化与相互矛盾的证据，time 为空表示时间未知，不据此推断年代；不把过去的安排、承诺或单次情绪当成现在的事实。资料由用户审阅保存，不能自动写回。
 在最终整理之前，要点须保留语义类型、原消息id以及否定/转述/单次参与/不确定等限制。字数不足可以省略整条弱线索，不能删掉限定词只留下裸主题。摘要重复或跨聊天出现相同名称不证明持续投入，不允许在复核或汇总中把弱线索升级为明确兴趣。
 只输出 JSON：{"background":"…","style":"…"}，不输出围栏或额外说明。"""
@@ -97,14 +97,11 @@ class Draft(Job):
             "phase": "reading", "done": 0, "total": 0, "batchesDone": 0, "coverage": {}}))
         self.data["depth"] = self.depth
 
-    def _set(self, **changes):
-        super()._set(**changes)
+    def _checkpoint(self):
         try:
             with self.store.lock, self.store.db:
                 self.store._meta("profileDraftRun", {**self.view(), "profile": self.profile, "version": VERSION})
         except sqlite3.ProgrammingError:
-            # Shutdown can close SQLite while an in-flight model request exits.
-            # Its last committed checkpoint remains resumable on next startup.
             pass
 
     def _coverage(self, counts=None):
@@ -151,8 +148,6 @@ class Draft(Job):
                                  "(SELECT 1 FROM profile_corpus_messages m WHERE m.user=c.user) LIMIT 1")
         if stale:
             raise SelfError("history-unverified", "部分旧聊天尚未核对完成，原有语料与摘要已保留，请恢复连接后继续")
-        # User-edited background/style is deliberately absent from the source
-        # analysis identity. It only changes the final writing request.
         signature = digest([VERSION, RULES, DEPTH_RULES[self.depth], self.depth, self.note_chars])
         old_depth = self.previous.get("depth")
         legacy = (digest([VERSION, RULES, DEPTH_RULES[old_depth], old_depth, self.note_chars])
@@ -243,8 +238,6 @@ class Draft(Job):
         if not rows:
             raise SelfError("source-unavailable", "无法确认分析资料的聊天来源，请重新开始分析")
         read = self.plugin.core.history_status
-        # SDK requests support a fresh source check; small in-process adapters
-        # may expose only the original two-argument history-status contract.
         options = {"fresh": True} if "fresh" in inspect.signature(read).parameters else {}
         source = self.corpus.meta("source")
         for row in rows:

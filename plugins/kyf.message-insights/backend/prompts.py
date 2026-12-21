@@ -1,20 +1,16 @@
 """Prompts, bounded request material and strict result parsing for 分析与建议.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-Moved from Core (message_analysis_contracts, advisor_reply_candidates, advisor_media) into
-the kyf.message-insights plugin, 2026-10-13. Rows use the Core history projection fields.
-Modified 2026-11-09: replies follow the user's own way of talking to this friend first; the
-friend's portrait is a description (ta's habits are ta's), and deep replies start from 自我剖析's
-researched likely reply.
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import hashlib
 import json
 import re
 import time
 import unicodedata
 
+from kyf_plugin.reply_rules import POINT_ACTION_ONLY, POINT_ACTION_TEXT, POINT_ACTIONS, ROUND_RULES
+
 VERSION = "message-analysis-v2"
-UNIFIED_VERSION = "round-analysis-and-suggestions-v7"
+UNIFIED_VERSION = "round-analysis-and-suggestions-v8"
 DEFAULT_CONTEXT_TOKENS = 32768
 OUTPUT_RESERVED_TOKENS = 4096
 THINKING_RESERVED_TOKENS = 24576
@@ -71,9 +67,9 @@ friend 是对方的画像（知己好友分析整理的对方表达方式、标�
 对方在意什么、用户本人真实的近况和说话方式。与最新聊天冲突时以最新聊天为准。
 """
 SUGGESTIONS_SYSTEM = REPLY_RULES + """
-本轮 targets 是好友从用户上次回复之后连续发来的全部消息（按时间顺序，可能只有一条）。sources 是已完整读取的受控微信前文与资料。
-把 targets 当作一轮整体来回复，不要逐条各回一句：可以合并回应，只回应其中重要的一两点，也可以逐点回应；
-问候、表情、重复或已经过时的内容可以略过，但对方明确提出的问题和请求不能漏掉不理。不把前文里较早、已回复过的消息当成本轮目标。
+本轮来信就是 targets（按时间顺序，可能只有一条），targetSourceIds 给出每条对应的 chat 来源 sourceId。sources 是已完整读取的受控微信前文与资料。
+""" + ROUND_RULES + """不把前文里较早、已回复过的消息当成本轮目标。
+先写 points 判断每条来信：targetSourceIds 里的每个 sourceId 各列一次，""" + POINT_ACTION_TEXT + """。三个方案共用这份判断，每个方案都要回应到所有 reply 的来信。
 三个方案是三种不同的整体回复思路（回应重点、先后顺序、详略或提问方式不同），不能只换同义词；正常闲聊可以自然接话，不强行延续。
 每个方案用 messages 按发送顺序列出用户要依次发出的 1 至 5 条微信消息，每条是一句简短自然的话，尽量在 40 字以内；
 条数贴合用户平时回这位好友时拆分消息的习惯（先看 myStyleWithFriend，再看前文里用户自己的消息与 personalReplyStyle），
@@ -86,7 +82,8 @@ pastReplies 是本人过去在相似情境下的真实回复（sameContact=true 
 第一个方案以 likelyReply 为基础：尽量保留它的说法、语气和条数，只修正与本轮聊天事实不符或编造的地方；
 另外两个方案换回应重点或方式，同样用本人的口吻。
 最终只返回一个JSON对象，不要Markdown或解释：
-{"replies":[{"label":"简短思路标签","messages":["第一条","第二条"]},{"label":"标签","messages":["…"]},{"label":"标签","messages":["…"]}]}
+{"points":[{"sourceId":"targetSourceIds中的实际值","action":"reply"}],"replies":[{"label":"简短思路标签","messages":["第一条","第二条"]},{"label":"标签","messages":["…"]},{"label":"标签","messages":["…"]}]}
+points 写在 replies 之前，每个 targetSourceIds 值恰好一项，""" + POINT_ACTION_ONLY + """；示意字符串必须换成输入中的实际值。
 replies恰好3个，label为1至24个字符，messages为1至5条、每条1至300个字符，三个方案的整体内容必须不同。
 """
 SYSTEM = """你帮助用户理解朋友这一轮微信消息。targets 是好友从用户上次回复之后连续发来的全部消息（按时间顺序，可能只有一条），
@@ -142,7 +139,8 @@ def row_from_view(view):
             "group_chat": 1 if view.get("group") else 0, "side": view.get("side"),
             "sender_id": view.get("senderId") or "", "sender_name": view.get("senderName") or "",
             "kind": view.get("kind"), "text": view.get("text") or "", "time_ms": view.get("time"),
-            "raw": view.get("raw") or "{}"}
+            "raw": view.get("raw") or "{}",
+            **({"autoReply": True} if view.get("side") == "self" and view.get("autoReply") is True else {})}
 
 
 def message_hash(row):
@@ -189,7 +187,7 @@ def format_line(row):
         except (OverflowError, OSError, ValueError):
             pass
     if row.get("side") == "self":
-        speaker = "我"
+        speaker = "AI代发（不是我本人的话）" if row.get("autoReply") is True else "我"
     else:
         speaker = row.get("sender_name") or row.get("sender_id") or "对方"
         if row.get("group_chat") and row.get("sender_id"):
@@ -211,10 +209,7 @@ def format_line(row):
 
 
 def material(rows, targets, friend_sources, observations, limit, attached=False):
-    """Only source entries included in this bounded request can later be cited.
-
-    ``attached``: ``observations`` are notes for images sent with the request, not descriptions.
-    """
+    """Only source entries included in this bounded request can later be cited."""
     sources = []
     target_set = set(targets)
 
@@ -265,10 +260,18 @@ def material(rows, targets, friend_sources, observations, limit, attached=False)
     return json.dumps(payload, ensure_ascii=False), {source["sourceId"]: source for source in sources}
 
 
+def target_source_ids(targets, sources):
+    """The chat sourceIds of the round's target messages, as ``targetSourceIds`` lists them."""
+    return [source_id for source_id, source in sources.items()
+            if source.get("kind") == "chat" and source.get("messageId") in targets]
+
+
 def correction_instruction(part, targets, sources):
     """A bounded correction uses the original sources, never fabricated citation text."""
     if part == "suggestions":
-        return ("\n上一轮结果未通过回复结构校验。请依据同一份输入重新生成完整的 replies JSON 对象，"
+        return ("\n上一轮结果未通过回复结构校验。请依据同一份输入重新生成完整的 JSON 对象：先写 points，"
+                "把每个目标来源各列一次（sourceId 只能用：" + "、".join(target_source_ids(targets, sources)) + "），"
+                + POINT_ACTION_ONLY + "；再写 replies，"
                 "恰好三个不同方案，每个只含 label 和 messages（1 至 5 条消息）；遵守长度和事实边界，"
                 "不输出解释、分析、代码围栏或不完整片段，不用预设套话补齐。")
     if part != "analysis":
@@ -358,7 +361,7 @@ def _reply_messages(reply, index):
     return (reply["label"], [reply["text"]]) if "text" in reply else None
 
 
-def parse_reply_candidates(text):
+def parse_reply_candidates(text, targets=None):
     """Accept complete JSON only; never manufacture missing reply content."""
     def invalid():
         raise InsightError("invalid-suggestions", "模型未返回三个有效且不同的回复方案，请等待新消息或重试")
@@ -366,7 +369,7 @@ def parse_reply_candidates(text):
         value = _json_output(text, 16000)
     except (ValueError, TypeError, RecursionError):
         invalid()
-    if not isinstance(value, dict) or set(value) != {"replies"}:
+    if not isinstance(value, dict) or set(value) not in ({"replies"}, {"points", "replies"}):
         invalid()
     replies = value["replies"]
     if not isinstance(replies, list) or len(replies) != 3:

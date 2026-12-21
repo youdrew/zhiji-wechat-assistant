@@ -16,7 +16,7 @@ function historyScope(value) {
 }
 
 function createHistoryWindows({ BrowserWindow, mainWindow, clientUrl, screen, ipcMain, trustedMainFrame,
-  openImagePreview = () => false, openerWindow = () => mainWindow }) {
+  openImagePreview = () => false, openerWindow = () => mainWindow, imageTransfer = null }) {
   // Modified 2026-11-04: independent chat windows open history too; locate returns to the opener.
   const windows = new Map();
   const mainContents = mainWindow.webContents;
@@ -110,6 +110,15 @@ function createHistoryWindows({ BrowserWindow, mainWindow, clientUrl, screen, ip
     const entry = entryFor(event), scope = imageScope(value);
     return activated === true && sameConversation(entry, scope) && !mainWindow.isDestroyed() ? openImagePreview(scope) : false;
   });
+  // Added 2026-12-14: drag an image of this conversation out as its original file.
+  const dragListeners = imageTransfer ? {
+    "history:image-drag": (event, value) => {
+      const entry = entryFor(event), scope = imageScope(value);
+      if (sameConversation(entry, scope) && !mainWindow.isDestroyed()) void imageTransfer.drag(event.sender, scope);
+    },
+    "history:image-drag-release": event => { if (entryFor(event)) imageTransfer.release(event.sender); },
+  } : {};
+  for (const [name, listener] of Object.entries(dragListeners)) ipcMain.on(name, listener);
   function mainNavigation(_event, _url, inPlace, isMainFrame) {
     if (isMainFrame !== false && !inPlace) destroyAll();
   }
@@ -120,6 +129,7 @@ function createHistoryWindows({ BrowserWindow, mainWindow, clientUrl, screen, ip
     mainContents.off("render-process-gone", destroyAll);
     mainWindow.off("closed", close);
     for (const action of ["open", "context", "close", "locate", "image"]) ipcMain.removeHandler(`history:${action}`);
+    for (const [name, listener] of Object.entries(dragListeners)) ipcMain.removeListener(name, listener);
   }
   mainContents.on("did-start-navigation", mainNavigation);
   mainContents.on("render-process-gone", destroyAll);

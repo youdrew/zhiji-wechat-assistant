@@ -1,7 +1,6 @@
 """Personal tendencies: synthetic local corpus, bounded evidence and fake model only.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import copy
 import json
 import sys
@@ -150,6 +149,40 @@ class PersonaTests(unittest.TestCase):
         self.assertIsNotNone(next(row["inference"] for row in result["dimensions"] if row["key"] == "big5_e"))
         self.assertEqual(len([row for row in self.models.requests if row["step"] == "self-persona-audit"]), 1)
 
+    def test_type_previews_and_pages_match_dominance_or_absence_of_it(self):
+        cases = (("dominant", ("合作", "合作", "合作", "回避"), False, ["message-1", "message-2", "message-3"], ["message-4"]),
+                 ("none", ("合作", "回避"), True, ["message-1", "message-2"], []))
+        for name, values, select_all, evidence_ids, counter_ids in cases:
+            with self.subTest(dominant=name):
+                job = Persona(self.plugin, self.store, "synthetic-account", self.corpus, "deep")
+                job.revision, job.source = self.corpus.meta("revision", 0), self.corpus.meta("source")
+                job.room, job.output_tokens = 12000, 1024
+                job.coverage = {"ownMessages": len(values), "analyzedMessages": len(values)}
+                items = []
+                for index, value in enumerate(values, 1):
+                    item = self.item(value)
+                    item["id"], item["time"] = "message-" + str(index), index * 86400000
+                    items.append(evidence_record(proof(index, key="conflict", value=value, quote=value),
+                                                 item, "conflict-" + str(index)))
+                if select_all:
+                    self.models.responses = [
+                        {"text": "两种冲突表现均有依据", "confidence": "有一定依据", "scope": "所见聊天时期",
+                         "support": [row["eid"] for row in items], "counter": []},
+                        {"accepted": True, "reason": "已核对原话和范围"}]
+                inference = job._infer(Context(), "conflict", items)
+                self.assertEqual((inference["evidenceTotal"], inference["counterTotal"]),
+                                 (len(evidence_ids), len(counter_ids)))
+                self.assertEqual([row["id"] for row in inference["evidence"]], evidence_ids)
+                self.assertEqual([row["id"] for row in inference["counter"]], counter_ids)
+                dimensions = {key: (None, inference if key == "conflict" else None)
+                              for key, _ in self.persona.dimensions + self.persona.reports}
+                identity = "type-evidence-" + name
+                self.persona.begin(identity, {})
+                self.persona.publish(identity, dimensions, {}, evidence=items)
+                for side, expected in (("evidence", evidence_ids), ("counter", counter_ids)):
+                    page = self.persona.evidence_page("conflict", side=side)
+                    self.assertEqual((page["total"], [row["id"] for row in page["items"]]), (len(expected), expected))
+
     def test_published_evidence_pages_keep_citations_first_and_expose_the_full_set(self):
         rows = [{"eid": f"proof{index:02d}", "key": "big5_e", "kind": "support", "value": "低", "id": str(index),
                  "time": index, "quote": f"合成原话{index}", "reason": "合成理由"} for index in range(20)]
@@ -186,7 +219,6 @@ class PersonaTests(unittest.TestCase):
             self.persona.evidence_page("big5_e", offset=1, expected_version=before)
         self.assertEqual(failure.exception.code, "stale-evidence")
         self.assertEqual(self.persona.evidence_page("big5_e", expected_version=after)["total"], 2)
-        # Ordering and dictionary serialization are not a different proof set.
         self.persona.publish("snapshot", result, {}, evidence=[dict(reversed(list(more.items()))), row])
         self.assertEqual(self.persona.view()["version"], after)
         self.persona.publish("snapshot", result, {}, evidence=[])
@@ -282,8 +314,6 @@ class PersonaTests(unittest.TestCase):
             self.corpus._changed()
 
     def test_internal_evidence_ids_are_scrubbed_from_every_displayed_conclusion(self):
-        # The synthesis model sees each evidence row's id and sometimes copies it into
-        # the prose (live 2026-10-29). Stored rows keep their ids; every read is clean.
         cases = {
             "主张表达自由（sp_c9ecdaf7adf06a5ce3d10729），反对思想钳制。": "主张表达自由，反对思想钳制。",
             "见sp_c9ecdaf7adf06a5ce3d10729、sp_ffffffffffffffffffffffff都支持": "都支持",
@@ -399,7 +429,6 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(self.dimension(self.persona.view(), "big5_e")["inference"], inference)
 
     def test_paused_batches_are_reused_and_changing_depth_reprocesses_them(self):
-        # Small batches create a committed prefix before the next request stops.
         self.models.context_tokens = 8192
         original_generate = self.models.generate
         successful = []
@@ -430,7 +459,6 @@ class PersonaTests(unittest.TestCase):
         result = self.run_persona()
         self.assertIsNone(self.dimension(result, "big5_e")["inference"])
         self.assertEqual(result["selfReports"]["mbti"]["text"], "INFP")
-        # A single source message, even split into fragments, cannot make a stable inference.
         self.models.accept = True
         self.replace("我需要独处才能理清想法", "今天打算吃晚饭")
         self.replace("我也会主动社交", "今天天气不错")

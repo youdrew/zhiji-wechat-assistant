@@ -1,5 +1,6 @@
 "use strict";
 // Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
+const { copyViewerImage } = require("./image-transfer.cjs");
 
 function imageScope(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -10,8 +11,27 @@ function imageScope(value) {
   return { account, user, id };
 }
 
-function createImagePreviews({ BrowserWindow, mainWindow, clientUrl, screen }) {
+// Modified 2026-12-14: Ctrl+C copies the shown image and dragging it out hands the OS the original file
+// (transfer: image-transfer.cjs). The viewer's preload can only start or abandon that drag.
+function createImagePreviews({ BrowserWindow, mainWindow, clientUrl, screen, ipcMain = null, transfer = null, preload = undefined }) {
   const windows = new Map();
+  const scopes = new WeakMap();
+  // Only a viewer's own top frame; the image is the one that window was opened for.
+  function senderScope(event) {
+    for (const preview of windows.values()) {
+      if (preview.isDestroyed() || event?.sender !== preview.webContents) continue;
+      return event.senderFrame === preview.webContents.mainFrame ? scopes.get(preview) ?? null : null;
+    }
+    return null;
+  }
+  const listeners = ipcMain && transfer ? {
+    "image-viewer:drag": event => {
+      const scope = senderScope(event);
+      if (scope) void transfer.drag(event.sender, scope);
+    },
+    "image-viewer:release": event => { if (senderScope(event)) transfer.release(event.sender); },
+  } : {};
+  for (const [name, listener] of Object.entries(listeners)) ipcMain.on(name, listener);
   function closeAll() {
     for (const preview of windows.values()) if (!preview.isDestroyed()) preview.destroy();
     windows.clear();
@@ -37,11 +57,12 @@ function createImagePreviews({ BrowserWindow, mainWindow, clientUrl, screen }) {
       autoHideMenuBar: true, resizable: true,
       webPreferences: {
         contextIsolation: true, sandbox: true, nodeIntegration: false,
-        webSecurity: true, devTools: false,
+        webSecurity: true, devTools: false, preload,
         session: mainWindow.webContents.session,
       },
     });
     windows.set(key, preview);
+    scopes.set(preview, scope);
     const target = new URL("image-viewer.html", clientUrl);
     target.hash = new URLSearchParams(scope).toString();
     const contents = preview.webContents;
@@ -49,7 +70,12 @@ function createImagePreviews({ BrowserWindow, mainWindow, clientUrl, screen }) {
     for (const eventName of ["will-navigate", "will-redirect", "will-frame-navigate", "will-attach-webview"])
       contents.on(eventName, event => event.preventDefault());
     contents.on("before-input-event", (event, input) => {
-      if (input.type === "keyDown" && input.key === "Escape") { event.preventDefault(); preview.close(); }
+      if (input.type !== "keyDown") return;
+      if (input.key === "Escape") { event.preventDefault(); preview.close(); }
+      else if ((input.control || input.meta) && !input.alt && !input.shift && String(input.key).toLowerCase() === "c") {
+        event.preventDefault();
+        void copyViewerImage(contents);
+      }
     });
     preview.on("closed", () => { if (windows.get(key) === preview) windows.delete(key); });
     preview.once("ready-to-show", () => {
@@ -60,7 +86,10 @@ function createImagePreviews({ BrowserWindow, mainWindow, clientUrl, screen }) {
     void preview.loadURL(target.href).catch(() => { if (!preview.isDestroyed()) preview.destroy(); });
     return true;
   }
-  mainWindow.on("closed", closeAll);
+  mainWindow.on("closed", () => {
+    closeAll();
+    for (const [name, listener] of Object.entries(listeners)) ipcMain.removeListener(name, listener);
+  });
   mainWindow.webContents.on("render-process-gone", closeAll);
   mainWindow.webContents.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
     if (mainFrame && !inPlace) closeAll();

@@ -131,6 +131,15 @@ contextBridge.exposeInMainWorld("desktopHost", Object.freeze({
       return Promise.resolve(false);
     return ipcRenderer.invoke("real-client:open-chat-link", target.href, true);
   },
+  // Added 2026-12-14: dragging a chat image out hands the drop target its original file. Only the scope
+  // goes to the main process, which reads the file itself; releasing before it is ready abandons the drag.
+  startImageDrag(scope) {
+    if (window.top !== window || isSettingsWindow || !navigator.userActivation.isActive || !scope || typeof scope !== "object") return;
+    ipcRenderer.send("real-client:image-drag", { account: scope.account, user: scope.user, id: scope.id });
+  },
+  releaseImageDrag() {
+    if (window.top === window && !isSettingsWindow) ipcRenderer.send("real-client:image-drag-release");
+  },
   closeImagePreviews() {
     if (window.top === window) ipcRenderer.send("real-client:close-image-previews");
   },

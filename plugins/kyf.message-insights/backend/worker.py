@@ -1,14 +1,6 @@
 """One 分析与建议 job: freeze the context, ask the model, and keep only results that still match.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-Moved from Core (MessageAnalysis._work) into kyf.message-insights, 2026-10-13. Each job runs
-as a Core task, so its model calls carry an execution token and stop when the task stops.
-Modified 2026-11-09: a job covers one round, the friend's messages since the user's last reply,
-and saves under the round's last message; the reply also sees 本人画像, 对方画像 (described, not
-played) and the user's own way of talking to this friend. 回复分析深度: basic writes directly,
-standard lets the model think first, deep also has 自我剖析 research how the user would answer
-(their timeline and past replies) while the explanation is written.
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import hashlib
 import json
 import threading
@@ -17,7 +9,7 @@ import time
 from kyf_plugin import Cancelled, CoreError
 from media import MediaObservations, attachments
 from prompts import SYSTEM, InsightError, budget, correction_instruction, material, message_hash, parse_reply_candidates, \
-    parse_result, row_from_view, safety_margin, suggestions_system
+    parse_result, row_from_view, safety_margin, suggestions_system, target_source_ids
 from sources import structured_sources
 from personalization import APPLICABILITY, payload as expression_payload, query_from_rows as expression_query, \
     retrieve as expression_context, still_current
@@ -25,7 +17,6 @@ from prompts import with_fields
 
 CONTEXT_ROWS = 100
 QUERY_CONTEXT = 4
-# Room an attached image takes in the model context, counted in prompt characters.
 IMAGE_CHARS = 1500
 RESEARCH_TURNS = 20
 RESEARCH_TURN_CHARS = 1000
@@ -92,7 +83,8 @@ def research_turns(rows):
         if row["kind"] == "system":
             continue
         text = " ".join((row.get("text") or "").split()) or "[%s]" % (row.get("kind") or "消息")
-        turns.append({"from": "friend" if row["side"] == "other" else "me", "text": text[:RESEARCH_TURN_CHARS]})
+        turns.append({"from": "friend" if row["side"] == "other" else "me", "text": text[:RESEARCH_TURN_CHARS],
+                      **({"autoReply": True} if row["side"] == "self" and row.get("autoReply") is True else {})})
     turns = turns[-RESEARCH_TURNS:]
     return turns if turns and turns[-1]["from"] == "friend" else []
 
@@ -172,7 +164,6 @@ class Worker:
             return
         self.plugin.run_task(created["task"], created["execution"], lambda context: self._work(job, context))
 
-    # Checks -----------------------------------------------------------------------------------------------------------
     def _check(self, job, context, fresh=False):
         if job.cancelled.is_set() or context.cancelled.is_set():
             raise Cancelled()
@@ -186,8 +177,6 @@ class Worker:
         self.insights.check_account(job.account)
         if job.model_stamp is not None and self.insights.config_stamp(refresh=True) != job.model_stamp:
             raise Stop("模型配置已变化，请重试未完成的部分")
-        # New-message refreshes temporarily change proof availability and the whole
-        # profile stamp. Verify the actual frozen messages once Core is ready again.
         deadline = time.monotonic() + READY_WAIT
         while True:
             status = self._wait_ready(job, context, prepare=False, deadline=deadline)
@@ -200,7 +189,7 @@ class Worker:
             after = context.core.history_status(job.account, job.user)
             if after.get("state") != "ready" or any(after.get(key) != status.get(key) for key in
                     ("sourceFingerprint", "currentSourceFingerprint", "epoch")):
-                continue  # A refresh during the read is not evidence that a message was removed.
+                continue
             for message_id, digest in job.hashes.items():
                 row = current.get(message_id)
                 if row is None or message_hash(row) != digest:
@@ -223,19 +212,17 @@ class Worker:
         raise InsightError("context-error", "聊天记录读取超时，请重试")
 
     def _generate_part(self, job, context, part, system, prompt, sources, limits, thinking=False, images=()):
-        # A thinking reply spends part of the output cap on reasoning before the JSON.
         request = {"system": system, "prompt": prompt, "jsonMode": True, "thinking": thinking,
                    "maxOutputTokens": limits["outputReservedTokens"] if thinking else
                    min(limits["outputReservedTokens"], 2048), **({"images": list(images)} if images else {})}
-        # A transport failure must not consume the chance to correct a response.
-        # Two transport retries plus one correction bound each part to four calls.
         transport_retries = corrections = 0
         while True:
             self._check(job, context, fresh=True)
             try:
                 response = self.plugin.models.generate(context, request, step=part)
                 raw = response.get("text")
-                return ({job.ids[0]: parse_reply_candidates(raw)} if part == "suggestions" else
+                return ({job.ids[0]: parse_reply_candidates(raw, target_source_ids(job.round, sources))}
+                        if part == "suggestions" else
                         parse_result(raw, job.round, sources, anchor=job.ids[0]))
             except (Cancelled, Stop):
                 raise
@@ -312,7 +299,6 @@ class Worker:
             self._check(job, context)
             context.cancelled.wait(min(0.1, max(0, deadline - time.monotonic())))
 
-    # Work -------------------------------------------------------------------------------------------------------------
     def _work(self, job, context):
         job.context = context
         if job.cancelled.is_set():
@@ -346,13 +332,11 @@ class Worker:
             if job.round[-1] != job.ids[0]:
                 raise InsightError("not-found", "这条好友消息不在当前可核对的记录中")
             image_service = self.plugin.models.service_for("image")
-            # The main model looks at the pictures itself; only a separate image model describes them first.
             direct = "main" in (image_service.get("roles") or []) or image_service.get("stamp") == job.model_stamp
             collected, observations = {}, {}
             if direct:
                 collected = self.media.collect_images(context, rows, recent_messages=CONTEXT_ROWS, priority_ids=job.round)
             else:
-                # 媒体观察缓存身份跟随图片模型。
                 observations = self.media.collect(context, rows, scope=job.binding[0], model_fp=image_service.get("stamp"),
                                                   recent_messages=CONTEXT_ROWS, priority_ids=job.round)
             limit = limits["inputBudgetChars"]
@@ -375,7 +359,7 @@ class Worker:
                     return text, base_sources, text != base or not extra
                 except InsightError:
                     base, base_sources = material(rows, job.round, friend_sources, notes, limit, attached=direct)
-                    return base, base_sources, False  # A large round takes precedence over optional material.
+                    return base, base_sources, False
 
             def build(extra):
                 """The prompt, its sources, whether ``extra`` fitted, and the images its notes number."""
@@ -384,8 +368,8 @@ class Worker:
                 notes, images = attachments(collected)
                 for _ in range(3):
                     text, found, fitted = fill(extra, notes)
-                    # An earlier message cut for room takes its images with it; the rest are renumbered.
-                    kept = {item["messageId"] for item in found.values() if item["kind"] == "observation"}
+                    kept = {item["messageId"] for item in found.values() if item["kind"] == "observation"
+                            and isinstance(item.get("messageId"), str)}
                     notes, fewer = attachments(collected, kept)
                     if len(fewer) == len(images):
                         break
@@ -395,10 +379,8 @@ class Worker:
             personal = research = None
             reply_prompt, reply_sources, reply_images, extra = prompt, sources, images, {}
             if "suggestions" in spec["parts"]:
-                # Research runs in 自我剖析 while the explanation is written; the reply waits for it.
                 research = self._start_research(job, context, rows) if depth == "deep" else None
                 personal_budget = min(5000, limit // 4)
-                # The round and the few messages before it say what situation to look up, not the whole window.
                 personal_query = expression_query(rows[-(len(job.round) + QUERY_CONTEXT):])
                 personal = expression_context(context.core, job.account, user, job.ids[0], personal_query, personal_budget)
                 examples = expression_payload(personal, personal_budget)
@@ -424,15 +406,14 @@ class Worker:
                             if fitted:
                                 reply_prompt, reply_sources, reply_images = researched, researched_sources, researched_images
                     results = self._generate_part(job, context, part, reply_system if part == "suggestions" else SYSTEM,
-                                                  reply_prompt if part == "suggestions" else prompt, sources, limits,
+                                                  reply_prompt if part == "suggestions" else prompt,
+                                                  reply_sources if part == "suggestions" else sources, limits,
                                                   thinking=part == "suggestions" and depth != "basic",
                                                   images=reply_images if part == "suggestions" else images)
                     self._check(job, context, fresh=True)
                     if part == "suggestions" and personal is not None:
                         if not still_current(context.core, job.account, user, job.ids[0], personal, personal_query, personal_budget):
                             raise Stop("本人的知识库或资料已变化，请重试回复建议")
-                        # Validation can wait on Core/source reads; respect a stop
-                        # delivered while that request was in flight.
                         self._check(job, context)
                     store.finish(user, job.ids, spec["generation"], "ready", results=results, part=part)
                 except (Cancelled, Stop):

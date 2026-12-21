@@ -1,10 +1,10 @@
 """Bounded lexical retrieval and fresh evidence checks for style-only examples.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import hashlib
 import json
 import math
+import time
 
 from self_contracts import MAX_QUERY_CHARS, MAX_SOURCES, SelfError, integer, now_ms
 from self_samples import scene, terms
@@ -21,33 +21,48 @@ def digest(row):
 
 
 class Retrieval:
-    def __init__(self, core, store, account):
+    def __init__(self, core, store, account, *, defer_verification=False):
         self.core, self.store, self.account = core, store, account
+        self.defer_verification = defer_verification
         self.mode = "lexical"
         self.semantic_partial = False
         self.semantic_scanned = 0
 
     @staticmethod
     def _source_moved(status, rows):
-        """The account as a whole now answers from another source identity.
-
-        Says nothing about this contact: the identity follows the snapshot directory,
-        which follows TEMP, so a restart from another shell is enough. These rows cannot
-        be verified right now and are not returned, but a search must not delete them —
-        one such restart once emptied a 78,386-sample library, search by search.
-        """
+        """The account as a whole now answers from another source identity."""
         return any(status.get("currentSourceFingerprint", row["source"]) != row["source"] for row in rows)
 
+    def _history_statuses(self, users):
+        if not users:
+            return {}
+        status_many = getattr(self.core, "history_status_many", None)
+        if not callable(status_many):
+            return {user: self.core.history_status(self.account, user) for user in users}
+        response = status_many(self.account, list(users))
+        results = response.get("results") if isinstance(response, dict) else None
+        if (not isinstance(results, list) or len(results) != len(users) or
+                any(not isinstance(item, dict) or not isinstance(item.get("user"), str) for item in results)):
+            return {}
+        statuses = {item["user"]: item for item in results}
+        return statuses if statuses.keys() == users.keys() else {}
+
     def _verify_many(self, rows):
+        if self.defer_verification:
+            return [self.references_current([{"id": row["id"], "hash": digest(row)}]) for row in rows]
+        return self._verify_source(rows)
+
+    def _verify_source(self, rows):
         """Share fresh source reads only within this bounded verification batch."""
         groups, prepared, verified = {}, {}, set()
         for row in rows:
             current = self.store.rows("SELECT * FROM samples WHERE id=? AND NOT EXISTS(SELECT 1 FROM exclusions WHERE sample_id=id)", (row["id"],))
             if current and digest(current[0]) == digest(row):
                 groups.setdefault(row["user"], []).append(row)
+        statuses = self._history_statuses(groups)
         for user, candidates in groups.items():
-            status = self.core.history_status(self.account, user)
-            if self._source_moved(status, candidates):
+            status = statuses.get(user)
+            if status is None or self._source_moved(status, candidates):
                 continue
             if any(status.get("sourceFingerprint") != row["source"] or
                    status.get("epoch") != row["epoch"] for row in candidates):
@@ -80,6 +95,7 @@ class Retrieval:
         else:
             checks = {request["user"]: self.core.post("history/verify", {"account": self.account, "fresh": True, **request})
                       for request in requests}
+        statuses = self._history_statuses(prepared)
         for user, (candidates, proofs, items) in prepared.items():
             check = checks[user]
             results = check.get("results", []) if isinstance(check, dict) else []
@@ -90,8 +106,8 @@ class Retrieval:
             states = {item["id"]: item["state"] for item in results}
             if len(states) != len(items) or states.keys() != items.keys():
                 continue
-            status = self.core.history_status(self.account, user)
-            if self._source_moved(status, candidates):
+            status = statuses.get(user)
+            if status is None or self._source_moved(status, candidates):
                 continue
             if any(status.get("sourceFingerprint") != row["source"] or
                    status.get("epoch") != row["epoch"] for row in candidates):
@@ -104,7 +120,6 @@ class Retrieval:
                 continue
             verified.update(identifier for identifier, evidence in proofs.items()
                             if all(states[item["id"]] == "same" for item in evidence))
-        # Reset, exclusion or another contact's verification can run in flight.
         return [row["id"] in verified and self.references_current([{"id": row["id"], "hash": digest(row)}]) for row in rows]
 
     def _verify(self, row):
@@ -118,9 +133,6 @@ class Retrieval:
             weight, order, values = "hit.weight", "hit.weight DESC,s.time_ms DESC", [*tokens, *values]
         else:
             matches, weight, order = "samples s", "0", "s.time_ms DESC"
-        # Score each matching term once, then load text/evidence only for the
-        # existing 500-candidate limit. Common single characters can match most
-        # of a large library; correlated score probes used to revisit its index.
         return self.store.rows("WITH candidates AS MATERIALIZED (SELECT s.id,s.time_ms," + weight + " weight FROM " +
                                matches + " JOIN conversations c ON c.user=s.user WHERE " + " AND ".join(conditions) +
                                " ORDER BY " + order + " LIMIT 500) "
@@ -141,17 +153,24 @@ class Retrieval:
         source = self.store.meta("source")
         if source is None or params.get("sourceFingerprint") not in (None, source):
             return []
+        scope = params.get("scope", "inherit")
+        if scope not in ("inherit", "contact", "global"):
+            raise SelfError("invalid-request", "检索作用域只支持 inherit、contact 或 global")
         conditions, values = ["s.source=?", "s.time_ms<?", "NOT EXISTS(SELECT 1 FROM exclusions WHERE sample_id=s.id)"], [source, before]
         if user and before_seq:
             conditions.append("(s.user<>? OR s.to_seq<?)")
             values.extend((user, before_seq))
-        # ``onlyUser`` (分析与建议, 2026-11-09): only this contact's samples, without the two-per-contact cap.
-        only = bool(user) and params.get("onlyUser") is True
+        only = bool(user) and (scope == "contact" or scope == "inherit" and params.get("onlyUser") is True)
         if only:
             conditions.append("s.user=?")
             values.append(user)
+        elif user and scope == "global":
+            conditions.append("s.user<>?")
+            values.append(user)
         cap = limit if only else 2
+        lexical_started = time.monotonic()
         rows = self._lexical(tokens, conditions, values)
+        lexical_ms = round((time.monotonic() - lexical_started) * 1000)
         target_scene = scene(query)
         query_weights = {token: 0.22 if len(token) == 1 else 1 for token in tokens}
         excluded = set(params.get("excludeMessageIds") or [])
@@ -162,14 +181,15 @@ class Retrieval:
             overlap = sum(weight for token, weight in query_weights.items() if token in own)
             lexical = overlap / max(1, sum(query_weights.values()))
             age = max(0, before - row["time_ms"]) / 86400000
-            row["score"] = lexical + (0.12 if row["user"] == user else 0) + (
+            row["score"] = lexical + (0.12 if scope != "global" and row["user"] == user else 0) + (
                 0.1 if target_scene != "闲聊" and target_scene == row["scene"] else 0) + 0.04 / (1 + math.log1p(age))
         lexical_ranked = sorted(rows, key=lambda row: (-row["score"], -row["time_ms"], row["id"]))
-        semantic = recall(self.core, self.store, self.account, query, source, before, user, before_seq)
+        semantic_user = None if scope == "global" else user
+        semantic = recall(self.core, self.store, self.account, query, source, before, semantic_user,
+                          before_seq if semantic_user else None)
         self.mode = "hybrid" if semantic["used"] else "lexical"
         self.semantic_partial, self.semantic_scanned = semantic["partial"], semantic["scanned"]
-        # Independent routes are fused by reciprocal rank. Exact keyword
-        # coverage earns a small boost; contact/scene affinity only breaks ties.
+        self.semantic_timings = {**(semantic.get("timings") or {}), "lexicalMs": lexical_ms}
         lexical_order = {row["id"]: rank + 1 for rank, row in enumerate(lexical_ranked[:64])}
         semantic_order = {identifier: rank + 1 for rank, identifier in enumerate(semantic["ids"])}
         combined = {row["id"]: row for row in lexical_ranked[:64]}
@@ -183,6 +203,8 @@ class Retrieval:
                     continue
                 if only and row["user"] != user:
                     continue
+                if scope == "global" and row["user"] == user:
+                    continue
                 combined[row["id"]] = row
         for row in combined.values():
             kinds = [kind for kind, order in (("lexical", lexical_order), ("semantic", semantic_order)) if row["id"] in order]
@@ -192,10 +214,9 @@ class Retrieval:
                 own = set(terms(row["input"]))
                 coverage = sum(weight for token, weight in query_weights.items() if token in own) / max(1, sum(query_weights.values()))
                 row["score"] = score + (0.01 if coverage >= 0.8 and tokens else 0) + (
-                    0.0008 if row["user"] == user else 0) + (0.0005 if target_scene != "闲聊" and row["scene"] == target_scene else 0)
+                    0.0008 if scope != "global" and row["user"] == user else 0) + (0.0005 if target_scene != "闲聊" and row["scene"] == target_scene else 0)
         ranked = sorted(combined.values(), key=lambda row: (-row["score"], -row["time_ms"], row["id"]))
         selected, per_user, seen, position = [], {}, set(), 0
-        # At most 16 candidates incur source verification; no unbounded API fanout.
         while position < min(16, len(ranked)) and len(selected) < limit:
             batch, batch_users, batch_norms = [], {}, set()
             while position < min(16, len(ranked)) and len(batch) < min(4, limit - len(selected)):
@@ -206,9 +227,6 @@ class Retrieval:
                 if row["user"] == user and any(item["id"] in excluded for item in json.loads(row["evidence"])):
                     position += 1
                     continue
-                # Wait for this batch before spending reads on a duplicate or
-                # third sample from a contact. Retry it only if earlier ones
-                # fail verification, matching the sequential selection policy.
                 if row["norm"] in batch_norms or per_user.get(row["user"], 0) + batch_users.get(row["user"], 0) >= cap:
                     break
                 position += 1
@@ -219,7 +237,7 @@ class Retrieval:
                 if not valid or row["norm"] in seen or per_user.get(row["user"], 0) >= cap:
                     continue
                 selected.append({"id": row["id"], "hash": digest(row), "user": row["user"], "name": row["name"],
-                                 "sameContact": row["user"] == user, "timeMs": row["time_ms"], "scene": row["scene"],
+                                 "sameContact": scope != "global" and row["user"] == user, "timeMs": row["time_ms"], "scene": row["scene"],
                                  "input": row["input"], "reply": row["reply"], "score": round(row["score"], 6),
                                  "matchKinds": row["matchKinds"]})
                 seen.add(row["norm"])
@@ -237,7 +255,22 @@ class Retrieval:
             if not rows or ref.get("hash") != digest(rows[0]):
                 return False
             candidates.append(rows[0])
-        return all(self._verify_many(candidates))
+        return all(self._verify_source(candidates))
+
+    def verified(self, refs):
+        """The given samples that still match their WeChat source, in order, from one fresh read per batch."""
+        if not isinstance(refs, list) or any(not isinstance(ref, dict) or not isinstance(ref.get("id"), str) for ref in refs):
+            raise SelfError("invalid-request", "样例引用不正确")
+        current, rows = [], []
+        for ref in refs:
+            found = self.store.rows("SELECT * FROM samples WHERE id=? AND NOT EXISTS(SELECT 1 FROM exclusions WHERE sample_id=id)", (ref["id"],))
+            if found and ref.get("hash") == digest(found[0]):
+                current.append(ref)
+                rows.append(found[0])
+        checks = []
+        for start in range(0, len(rows), MAX_SOURCES):
+            checks.extend(self._verify_source(rows[start:start + MAX_SOURCES]))
+        return [ref for ref, valid in zip(current, checks) if valid]
 
     def references_current(self, refs):
         for ref in refs:
@@ -252,7 +285,6 @@ def bounded_context(sources, style, budget):
     output = {"sources": [], "text": HEADER, "profile": {"style": style[:min(1000, budget // 5)]}}
     for source in sources:
         item = dict(source)
-        # Full UI previews live in search. Model context uses short, attributed examples.
         item["input"], item["reply"] = item["input"][-600:], item["reply"][:600]
         tentative = {**output, "sources": output["sources"] + [item]}
         if len(json.dumps(tentative, ensure_ascii=False)) > budget:

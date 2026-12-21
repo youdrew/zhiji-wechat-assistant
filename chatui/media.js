@@ -8,6 +8,13 @@
   let observer = null;
   let imageEpoch = 0;
   const imageWindows = new Map();
+  // A drag waits for the original file; letting go first abandons it.
+  let dragging = false;
+  window.addEventListener("pointerup", () => {
+    if (!dragging) return;
+    dragging = false;
+    try { window.desktopHost?.releaseImageDrag?.(); } catch {}
+  });
   const kinds = new Set(["image", "sticker", "voice", "video"]);
   const labels = { image: "图片", sticker: "表情", voice: "语音", video: "视频" };
   const node = (tag, className, text) => {
@@ -225,6 +232,18 @@
       const play = node("span", "chat-video-play");
       play.appendChild(icon("video"));
       button.append(play, node("span", "chat-video-duration", duration(media.durationMs, true)));
+    }
+    // Added 2026-12-14: drag an image or sticker out (into WeChat, a folder, a document) as its original file.
+    if (opensImage && thumbnailURL) {
+      button.draggable = true;
+      image.draggable = false;
+      button.addEventListener("dragstart", event => {
+        event.preventDefault();
+        const selected = imageScope(scope, id);
+        if (!selected || !current() || image.hidden) return;
+        dragging = true;
+        try { window.desktopHost?.startImageDrag?.(selected); } catch {}
+      });
     }
     button.addEventListener("click", () => {
       if (opensImage) {

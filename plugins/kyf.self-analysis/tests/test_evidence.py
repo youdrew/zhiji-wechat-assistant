@@ -1,8 +1,6 @@
 """Shared evidence contract/regressions; synthetic messages and temporary DBs only.
 
-Fake responses test validation and caching, not the model's semantic accuracy.
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import copy
 import hashlib
 import json
@@ -22,7 +20,7 @@ from kyf_plugin import Cancelled, CoreError, ModelError
 from self_contracts import SelfError
 from self_model import retry_unavailable
 from self_evidence import (EvidenceStore, SharedEvidence, encoded, pack_messages, parse_decisions, parse_evidence,
-                           unpack_messages, window_messages, WINDOW_ITEMS, digest, legacy_cache_compatible,
+                           unpack_messages, window_messages, VERSION, WINDOW_ITEMS, digest, legacy_cache_compatible,
                            valid_cache_payload)
 from self_profile_analysis import message_base
 from self_store import Store
@@ -46,7 +44,6 @@ def values(index, quote="我喜欢篮球", kind="support"):
 
 
 def persona(index, quote="我是INFP", kind="selfReport"):
-    # MBTI is only a self-report; behaviour evidence leans to one end of a catalog dimension.
     return {"i": index, "key": "mbti" if kind == "selfReport" else "big5_e", "kind": kind,
             "value": "INFP" if kind == "selfReport" else "低",
             "quote": quote, "reason": "合成本人自述，尚非客观人格证明", "scope": "所见聊天时期", "topic": ""}
@@ -69,7 +66,7 @@ class Models:
 
     def generate(self, context, request, step=None):
         started = time.monotonic()
-        time.sleep(.05)  # wide enough for the dispatcher to overlap workers
+        time.sleep(.05)
         try:
             return self._generate(context, request, step)
         finally:
@@ -122,7 +119,33 @@ class SharedEvidenceTests(unittest.TestCase):
         context = context or Context()
         context.progress = lambda **values: self.reports.append(values)
         job = SharedEvidence(self.plugin, self.store, "synthetic-evidence", self.corpus, selected_depth)
+        self.job = job
         return job.work(context)
+
+    def partial_run(self, messages):
+        """Extract the first window only, so the remaining messages stay pending."""
+        self.corpus.change(messages)
+        calls = []
+
+        def stop_after_the_first_window(context, request):
+            calls.append(request["step"])
+            if len(calls) == 2:
+                context.cancelled.set()
+
+        self.models.hook = stop_after_the_first_window
+        context = Context()
+        context.progress = lambda **values: self.reports.append(values)
+        job = SharedEvidence(self.plugin, self.store, "synthetic-evidence", self.corpus, "deep")
+        with patch("self_evidence.WINDOW_ITEMS", 1), patch("self_evidence.EXTRACTION_WORKERS", 1):
+            with self.assertRaises(Cancelled):
+                job.work(context)
+        self.models.hook = None
+        return self.store.rows("SELECT position,message_id,fingerprint,item,done FROM self_evidence_active "
+                               "ORDER BY position")
+
+    def active_rows(self):
+        return self.store.rows("SELECT position,message_id,fingerprint,item,done FROM self_evidence_active "
+                               "ORDER BY position")
 
     def test_one_joint_extract_and_review_covers_three_domains_without_manual_data_or_history_access(self):
         with self.store.lock, self.store.db:
@@ -244,7 +267,7 @@ class SharedEvidenceTests(unittest.TestCase):
         self.assertEqual(len(self.models.requests), calls)
         self.assertEqual(len(list(self.evidence.records())), 2)
 
-    def test_source_quality_model_and_budget_are_cache_dependencies_even_with_empty_evidence(self):
+    def test_only_rules_and_corpus_rebuild_the_snapshot_while_model_and_budget_keep_it(self):
         self.models.empty = True
         identities = [self.run_job()["identity"]]
         self.evidence.summary_put("old-summary", {"text": "keep content cache"})
@@ -253,10 +276,11 @@ class SharedEvidenceTests(unittest.TestCase):
         identities.append(self.run_job("basic")["identity"])
         self.models.model = "synthetic-model-2"
         identities.append(self.run_job("basic")["identity"])
-        self.models.context_tokens = 16384
+        self.assertEqual(self.evidence.coverage()["modelSwitchedFrom"], "synthetic-model-1")
+        self.models.context_tokens = 65536
         identities.append(self.run_job("basic")["identity"])
-        self.assertEqual(len(set(identities)), 4)  # basic and deep share one extraction
-        self.assertEqual(len(self.models.requests), 4)
+        self.assertEqual(len(set(identities)), 2)
+        self.assertEqual(len(self.models.requests), 2)
         self.assertEqual(self.evidence.summary_get("old-summary"), {"text": "keep content cache"})
 
     def test_standard_and_deep_share_the_same_reviewed_raw_evidence(self):
@@ -268,7 +292,7 @@ class SharedEvidenceTests(unittest.TestCase):
         self.assertEqual(len(self.models.requests), before)
         self.assertEqual(second["coverage"]["depth"], "deep")
 
-    def test_service_without_cache_fingerprint_keeps_strict_legacy_route_identity(self):
+    def test_service_without_cache_fingerprint_no_longer_invalidates_on_model_identity(self):
         identities = [self.run_job()["identity"]]
         alias = self.models.model
         for field in ("fingerprint", "routeRevision", "actualModel", "backendId", "id"):
@@ -276,10 +300,10 @@ class SharedEvidenceTests(unittest.TestCase):
             self.models.model_fields.update(apiKey="PRIVATE_KEY_MUST_NOT_PERSIST", baseUrl="PRIVATE_ENDPOINT_MUST_NOT_PERSIST")
             before = len(self.models.requests)
             result = self.run_job()
-            self.assertGreater(len(self.models.requests), before)
+            self.assertEqual(len(self.models.requests), before, "the model identity is not a cache dependency")
             identities.append(result["identity"])
             self.assertEqual(self.models.model, alias)
-        self.assertEqual(len(set(identities)), 6)
+        self.assertEqual(len(set(identities)), 1)
         self.assertNotIn("PRIVATE_", encoded(self.evidence.meta("settings")))
 
     def route(self, revision, *, stable=True, endpoint="synthetic-endpoint"):
@@ -292,7 +316,7 @@ class SharedEvidenceTests(unittest.TestCase):
         if stable:
             self.models.model_fields["cacheFingerprint"] = base
 
-    def test_stable_cache_reuses_route_changes_but_preserves_model_and_endpoint_identity(self):
+    def test_stable_cache_reuses_route_model_and_endpoint_changes_without_reextracting(self):
         self.route(1)
         first = self.run_job()
         before = len(self.models.requests)
@@ -303,20 +327,20 @@ class SharedEvidenceTests(unittest.TestCase):
         self.assertEqual(reused["coverage"]["reusedMessages"], 2)
         for field in ("actualModel", "backendId", "version", "revision"):
             self.models.model_fields[field] = "synthetic-new-" + field
-            self.run_job()
-            self.assertGreater(len(self.models.requests), before)
-            before = len(self.models.requests)
+            result = self.run_job()
+            self.assertEqual(len(self.models.requests), before, "the model identity never invalidates a result")
+            self.assertEqual(result["identity"], first["identity"])
         self.route(3, endpoint="synthetic-other-endpoint")
         self.run_job()
-        self.assertGreater(len(self.models.requests), before)
+        self.assertEqual(len(self.models.requests), before)
 
-    def test_stable_cache_still_rejects_route_changes_during_inference(self):
+    def test_a_route_change_during_inference_is_recorded_and_keeps_the_results(self):
         self.route(1)
         self.models.hook = lambda *_args: self.route(2)
-        with self.assertRaises(SelfError) as caught:
-            self.run_job()
-        self.assertEqual(caught.exception.code, "model-changed")
-        self.assertEqual(list(self.evidence.records()), [])
+        self.run_job()
+        self.assertTrue(self.job.data["modelSwitched"])
+        self.assertIsInstance(self.job.data["modelSwitchedAt"], int)
+        self.assertEqual(len(list(self.evidence.records())), 2)
 
     def test_legacy_cache_migration_verifies_endpoint_hash_and_reuses_only_valid_payloads(self):
         self.route(1, stable=False)
@@ -352,6 +376,7 @@ class SharedEvidenceTests(unittest.TestCase):
         with self.store.lock, self.store.db:
             self.store.db.execute("UPDATE self_evidence_cache SET payload=? WHERE fingerprint=?",
                                   (encoded(invalid), rows[0]["fingerprint"]))
+        self.corpus.metadata["revision"] += 1
         result = self.run_job()
         self.assertEqual(result["coverage"]["reusedMessages"], 1)
         self.assertEqual(result["coverage"]["newlyAnalyzedMessages"], 1)
@@ -428,23 +453,22 @@ class SharedEvidenceTests(unittest.TestCase):
         self.assertEqual(self.store.rows("SELECT * FROM self_evidence_active ORDER BY position"), active)
         self.assertEqual(self.evidence.meta("settings"), old)
 
-    def test_model_route_or_context_switch_during_a_response_is_not_cached_under_the_old_identity(self):
-        for step, field in (("self-evidence-extract", "fingerprint"), ("self-evidence-extract", "routeRevision"),
-                            ("self-evidence-extract", "contextTokens")):
-            with self.subTest(step=step, field=field):
+    def test_a_model_route_or_context_switch_during_a_response_keeps_the_committed_results(self):
+        for field in ("fingerprint", "routeRevision", "contextTokens"):
+            with self.subTest(field=field):
                 self.models.model += "-fresh"
+                with self.store.lock, self.store.db:
+                    self.store.db.execute("DELETE FROM self_evidence_cache")
                 def switch(context, request):
-                    if request["step"] == step:
-                        if field == "contextTokens":
-                            self.models.context_tokens += 4096
-                        else:
-                            self.models.model_fields[field] = "new-synthetic-route"
+                    if field == "contextTokens":
+                        self.models.context_tokens += 4096
+                    else:
+                        self.models.model_fields[field] = "new-synthetic-route"
                 self.models.hook = switch
-                with self.assertRaises(SelfError) as caught:
-                    self.run_job()
-                self.assertEqual(caught.exception.code, "model-changed")
-                self.assertEqual(self.evidence.coverage()["analyzedParts"], 0)
-                self.assertEqual(list(self.evidence.records()), [])
+                self.run_job()
+                self.assertTrue(self.job.data["modelSwitched"])
+                self.assertEqual(self.evidence.coverage()["analyzedParts"], 2)
+                self.assertEqual(len(list(self.evidence.records())), 2)
         self.models.hook = None
         self.assertEqual(self.run_job()["coverage"]["analyzedMessages"], 2)
 
@@ -539,8 +563,8 @@ class SharedEvidenceTests(unittest.TestCase):
         self.assertEqual(self.run_job()["coverage"]["analyzedMessages"], 1)
 
     def test_an_unusable_batch_finishes_partial_without_stalling_and_retries_next_pass(self):
-        invalid = encoded({"messages": [], "contextRows": []})  # the model echoed its input
-        self.models.responses = [invalid] * 9  # both items fail at every size, three tries each
+        invalid = encoded({"messages": [], "contextRows": []})
+        self.models.responses = [invalid] * 9
         with self.assertRaises(SelfError) as caught:
             self.run_job()
         self.assertEqual(caught.exception.code, "evidence-incomplete")
@@ -568,8 +592,8 @@ class SharedEvidenceTests(unittest.TestCase):
 
     def test_an_unusable_batch_is_bisected_and_then_extracts_normally(self):
         invalid = "这不是JSON"
-        self.models.responses = [invalid] * 3  # the two-item batch fails all three tries, then halves succeed
-        with patch("self_evidence.EXTRACTION_WORKERS", 1):  # the call sequence below is sequential
+        self.models.responses = [invalid] * 3
+        with patch("self_evidence.EXTRACTION_WORKERS", 1):
             result = self.run_job()
         self.assertEqual(result["coverage"]["analyzedParts"], 2)
         self.assertEqual(result["coverage"].get("skippedParts", 0), 0)
@@ -592,7 +616,7 @@ class SharedEvidenceTests(unittest.TestCase):
         def stall(context, request):
             calls.append(request["step"])
             if len(calls) == 1:
-                release.wait(10)  # this reply arrives far too late
+                release.wait(10)
         self.models.hook = stall
         self.addCleanup(release.set)
         return calls
@@ -610,7 +634,7 @@ class SharedEvidenceTests(unittest.TestCase):
         def stall(context, request):
             sizes.append(len(window_messages(request["prompt"])))
             if sizes[-1] > 1:
-                release.wait(10)  # the model loops on the whole window every time
+                release.wait(10)
         self.models.hook = stall
         self.addCleanup(release.set)
         with patch("self_evidence.STALLED_CALL_SECONDS", 0.3):
@@ -626,8 +650,6 @@ class SharedEvidenceTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
     def test_extraction_runs_batches_concurrently(self):
-        # Long-enough messages keep batches small, so several batches are in
-        # flight at once; overlapping call spans prove more than one worker ran.
         self.corpus.change([own(index, "很长的一句合成内容，让单条消息接近批预算的三分之一。" * 400) for index in range(1, 10)])
         result = self.run_job()
         self.assertGreaterEqual(result["coverage"]["analyzedParts"], 9)
@@ -650,7 +672,7 @@ class SharedEvidenceTests(unittest.TestCase):
             accepted.append([item["text"] for item in items])
 
         self.models.hook = localized_capacity
-        with patch("self_evidence.EXTRACTION_WORKERS", 1):  # sequential halving semantics
+        with patch("self_evidence.EXTRACTION_WORKERS", 1):
             result = self.run_job()
         sizes = [len(batch) for batch in accepted]
         self.assertGreaterEqual(len(set(failed)), 3)
@@ -670,12 +692,12 @@ class SharedEvidenceTests(unittest.TestCase):
                 if extracts[0] == 2:
                     context.cancelled.set()
         self.models.hook = pause
-        with patch("self_evidence.EXTRACTION_WORKERS", 1):  # commit ordering is sequential here
+        with patch("self_evidence.EXTRACTION_WORKERS", 1):
             with self.assertRaises(Cancelled):
                 self.run_job("basic")
         partial = self.evidence.coverage()
         self.assertEqual(partial["analyzedMessages"], 0)
-        self.assertTrue(0 < partial["analyzedParts"] < partial["totalParts"])  # the first window committed
+        self.assertTrue(0 < partial["analyzedParts"] < partial["totalParts"])
         self.models.hook = None
         with patch.object(self.corpus, "iter_messages", side_effect=AssertionError("resume reread prepared context")):
             result = self.run_job("basic")
@@ -718,6 +740,7 @@ class SharedEvidenceTests(unittest.TestCase):
         self.run_job()
         self.evidence.summary_put("preserved-summary", {"text": "cached"})
         self.corpus.change([own(index, "合成消息") for index in range(1, 151)])
+        self.corpus.metadata["revision"] += 1
         context, original = Context(), self.corpus.iter_messages
 
         def interrupted(after_id=0, limit=200):
@@ -738,6 +761,86 @@ class SharedEvidenceTests(unittest.TestCase):
         self.corpus.iter_messages = original
         self.assertEqual(self.run_job()["coverage"]["analyzedMessages"], 150)
 
+    def two_chats(self):
+        return [own(1, "我喜欢篮球", after=[line(20, "真的吗")]), own(2, "周末去爬山", user="other"),
+                own(3, "我更喜欢先独处整理思路"), own(4, "下周再约", user="other", before=[line(21, "有空吗")]),
+                own(5, "我最近在学做饭")]
+
+    def test_a_changed_chat_restages_only_that_chat_and_matches_a_full_restage(self):
+        self.corpus.change(self.two_chats())
+        first = self.run_job()
+        changed = copy.deepcopy(self.corpus.messages)
+        changed[3]["text"] = "下周六再约"
+        changed.append(own(6, "约好了", user="other"))
+        self.corpus.change(changed)
+        calls = len(self.models.requests)
+        with patch.object(self.corpus, "iter_messages", wraps=self.corpus.iter_messages) as reads,                 patch.object(self.corpus, "messages_by_rowid", wraps=self.corpus.messages_by_rowid) as hydrated:
+            incremental = self.run_job()
+        self.assertEqual(reads.call_count, 0, "an unchanged chat is never read again")
+        self.assertEqual(sorted(rowid for call in hydrated.call_args_list for rowid in call.args[0]), [2, 4, 6])
+        self.assertEqual(len(self.models.requests) - calls, 1)
+        self.assertEqual(sorted(item["text"] for item in window_messages(self.models.requests[calls]["prompt"])),
+                         ["下周六再约", "约好了"])
+        self.assertNotEqual(first["identity"], incremental["identity"])
+        rows = self.active_rows()
+        self.assertEqual([json.loads(row["message_id"])[1] for row in rows], ["m1", "m2", "m3", "m4", "m5", "m6"])
+        self.corpus.metadata["revision"] += 1
+        with patch.object(self.corpus, "iter_messages", wraps=self.corpus.iter_messages) as reads:
+            full = self.run_job()
+        self.assertGreater(reads.call_count, 0)
+        self.assertEqual(self.active_rows(), rows, "incremental and full re-stage give the same snapshot")
+        self.assertEqual(full["identity"], incremental["identity"])
+
+    def test_removed_messages_and_chats_leave_the_snapshot_without_reading_the_rest(self):
+        self.corpus.change(self.two_chats())
+        self.run_job()
+        self.corpus.change([row for row in copy.deepcopy(self.corpus.messages) if row["user"] != "other"])
+        with patch.object(self.corpus, "messages_by_rowid", wraps=self.corpus.messages_by_rowid) as hydrated:
+            self.run_job()
+        self.assertEqual(hydrated.call_count, 0)
+        self.assertEqual([json.loads(row["message_id"])[1] for row in self.active_rows()], ["m1", "m3", "m5"])
+        self.assertEqual(self.evidence.coverage()["ownMessages"], 3)
+
+    def test_an_interrupted_incremental_restage_keeps_the_previous_snapshot(self):
+        self.corpus.change(self.two_chats())
+        first = self.run_job()
+        rows, revision = self.active_rows(), self.evidence.meta("corpusRevision")
+        changed = copy.deepcopy(self.corpus.messages)
+        changed[1]["text"] = "周末去海边"
+        self.corpus.change(changed)
+        context, original = Context(), self.corpus.messages_by_rowid
+
+        def interrupted(rowids):
+            context.cancelled.set()
+            return original(rowids)
+
+        self.corpus.messages_by_rowid = interrupted
+        before = len(self.models.requests)
+        with self.assertRaises(Cancelled):
+            self.run_job(context=context)
+        self.assertEqual(len(self.models.requests), before)
+        self.assertEqual((self.active_rows(), self.evidence.meta("corpusRevision")), (rows, revision))
+        self.assertEqual(self.evidence.identity(), first["identity"])
+        self.assertEqual(self.store.rows("SELECT count(*) n FROM self_evidence_staging")[0]["n"], 0)
+        self.corpus.messages_by_rowid = original
+        self.run_job()
+        self.assertEqual(len(self.models.requests) - before, 1)
+        self.assertEqual(self.evidence.meta("corpusRevision"), self.corpus.meta("revision"))
+
+    def test_a_model_switch_with_a_changed_chat_keeps_the_other_chats_results(self):
+        self.corpus.change(self.two_chats())
+        self.run_job()
+        changed = copy.deepcopy(self.corpus.messages)
+        changed.append(own(6, "约好了", user="other"))
+        self.corpus.change(changed)
+        self.models.model = "another-synthetic-model"
+        calls = len(self.models.requests)
+        with patch.object(self.corpus, "iter_messages", wraps=self.corpus.iter_messages) as reads:
+            result = self.run_job()
+        self.assertEqual(reads.call_count, 0)
+        self.assertEqual(len(self.models.requests) - calls, 1)
+        self.assertEqual(result["coverage"]["analyzedMessages"], 6)
+
     def test_edit_in_the_middle_of_a_long_message_only_invalidates_the_changed_part(self):
         self.models.context_tokens, self.models.empty = 4096, True
         text = "甲" * 2500
@@ -752,6 +855,145 @@ class SharedEvidenceTests(unittest.TestCase):
         self.assertEqual(len(window_messages(self.models.requests[-1]["prompt"])), 1)
         self.assertEqual(result["coverage"]["reusedParts"], len(records) - 1)
         self.assertEqual(result["coverage"]["newlyAnalyzedParts"], 1)
+
+    def budget_messages(self):
+        return [own(index, f"合成本人原话第{index}句，我明确说我喜欢篮球") for index in range(1, 5)]
+
+    @staticmethod
+    def staged_shape(rows):
+        return [(row["position"], row["message_id"], row["fingerprint"], row["item"]) for row in rows]
+
+    def test_only_the_model_identity_changes_keeps_every_staged_part_and_result(self):
+        before = self.partial_run(self.budget_messages())
+        self.assertEqual([row["done"] for row in before], [1, 0, 0, 0])
+        identity, calls = self.evidence.identity(), len(self.models.requests)
+        self.models.model = "synthetic-model-2"
+        result = self.run_job()
+        self.assertEqual(len(self.models.requests) - calls, 1, "only the pending messages are extracted")
+        self.assertEqual([item["text"] for item in window_messages(self.models.requests[-1]["prompt"])],
+                         [json.loads(row["item"])["text"] for row in before[1:]])
+        self.assertEqual(self.staged_shape(self.active_rows()), self.staged_shape(before))
+        self.assertEqual([row["done"] for row in self.active_rows()], [1, 1, 1, 1])
+        self.assertEqual(result["identity"], identity)
+        self.assertEqual((result["coverage"]["reusedMessages"], result["coverage"]["newlyAnalyzedMessages"]), (1, 3))
+        self.assertEqual(self.evidence.coverage()["modelSwitchedFrom"], "synthetic-model-1")
+        self.assertEqual(self.evidence.meta("settings")["model"]["model"], "synthetic-model-2")
+
+    def test_a_larger_budget_keeps_every_staged_part_and_result(self):
+        before = self.partial_run(self.budget_messages())
+        identity, calls, staged_room = self.evidence.identity(), len(self.models.requests), self.evidence.meta("stagedRoom")
+        self.models.context_tokens = 65536
+        job = SharedEvidence(self.plugin, self.store, "synthetic-evidence", self.corpus)
+        self.assertGreater(job._settings(self.models.service())["room"], staged_room)
+        result = self.run_job()
+        self.assertEqual(len(self.models.requests) - calls, 1)
+        self.assertEqual(self.staged_shape(self.active_rows()), self.staged_shape(before))
+        self.assertEqual(result["identity"], identity)
+        self.assertEqual(self.evidence.meta("stagedRoom"), staged_room, "a larger room re-stages nothing")
+        self.assertEqual(self.evidence.meta("settings")["contextTokens"], 65536)
+
+    def test_a_smaller_budget_keeps_finished_messages_and_restages_only_the_rest(self):
+        before = self.partial_run(self.budget_messages())
+        identity, calls, staged_room = self.evidence.identity(), len(self.models.requests), self.evidence.meta("stagedRoom")
+        self.models.context_tokens = 8192
+        job = SharedEvidence(self.plugin, self.store, "synthetic-evidence", self.corpus)
+        small = job._settings(self.models.service())
+        self.assertLess(small["room"], staged_room)
+        result = self.run_job()
+        rows = self.active_rows()
+        kept = [row for row in rows if row["message_id"] == before[0]["message_id"]]
+        restaged = [row for row in rows if row["message_id"] != before[0]["message_id"]]
+        self.assertEqual([(row["position"], row["fingerprint"], row["item"], row["done"]) for row in kept],
+                         [(before[0]["position"], before[0]["fingerprint"], before[0]["item"], 1)])
+        self.assertEqual(len(restaged), 3)
+        old = {row["fingerprint"] for row in before}
+        self.assertTrue(all(row["fingerprint"] not in old for row in restaged), "the rest is cut for the new room")
+        positions = [row["position"] for row in rows]
+        self.assertEqual(len(positions), len(set(positions)), "positions never collide")
+        self.assertGreater(min(row["position"] for row in restaged), before[0]["position"])
+        self.assertNotEqual(result["identity"], identity, "a mixed re-stage is a new snapshot")
+        self.assertEqual(self.evidence.meta("stagedRoom"), small["room"])
+        self.assertEqual(self.evidence.coverage()["modelSwitchedFrom"], "synthetic-model-1")
+        self.assertEqual(result["coverage"]["reusedMessages"], 1)
+        self.assertEqual(len(self.store.rows("SELECT 1 FROM self_evidence_cache WHERE fingerprint=?",
+                                             (before[0]["fingerprint"],))), 1)
+        texts = [item["text"] for request in self.models.requests[calls:] for item in window_messages(request["prompt"])]
+        self.assertNotIn(json.loads(before[0]["item"])["text"], texts, "a finished message is never extracted again")
+
+    def test_an_interrupted_mixed_restage_never_leaves_a_half_filled_snapshot(self):
+        self.partial_run(self.budget_messages())
+        self.models.context_tokens = 8192
+        context, original = Context(), self.corpus.iter_messages
+
+        def interrupted(after_id=0, limit=200):
+            rows = original(after_id, limit)
+            if after_id:
+                context.cancelled.set()
+            return rows
+
+        self.corpus.iter_messages = interrupted
+        with self.assertRaises(Cancelled):
+            self.run_job(context=context)
+        self.assertFalse(self.evidence.meta("prepared"), "a snapshot missing its dropped messages is never prepared")
+        self.assertIsNone(self.evidence.identity())
+        self.corpus.iter_messages = original
+        self.assertEqual(self.run_job()["coverage"]["analyzedMessages"], 4)
+
+    def test_changed_rules_or_version_still_restage_the_whole_snapshot(self):
+        self.run_job()
+        before, identity, calls = self.active_rows(), self.evidence.identity(), len(self.models.requests)
+        with patch("self_evidence.WINDOW", "另一套合成提取规则"):
+            result = self.run_job()
+        rows = self.active_rows()
+        self.assertEqual([row["position"] for row in rows], [row["position"] for row in before])
+        self.assertTrue(all(new["fingerprint"] != old["fingerprint"] for new, old in zip(rows, before)))
+        self.assertGreater(len(self.models.requests), calls)
+        self.assertNotEqual(result["identity"], identity)
+        with patch("self_evidence.VERSION", VERSION + 1):
+            versioned = self.run_job()
+        self.assertNotEqual(versioned["identity"], result["identity"])
+        self.assertTrue(all(new["fingerprint"] != old["fingerprint"] for new, old in zip(self.active_rows(), rows)))
+
+    def test_a_changed_source_or_corpus_revision_still_restages_everything(self):
+        self.run_job()
+        calls = len(self.models.requests)
+        self.corpus.metadata["revision"] += 1
+        with patch.object(self.corpus, "iter_messages", wraps=self.corpus.iter_messages) as reads:
+            self.run_job()
+        self.assertGreater(reads.call_count, 0, "a new revision must re-read and re-stage the corpus")
+        self.assertEqual(len(self.models.requests), calls, "identical parts still hit the content cache")
+        self.corpus.metadata["source"] = "another-synthetic-source"
+        with patch.object(self.corpus, "iter_messages", wraps=self.corpus.iter_messages) as reads:
+            self.run_job()
+        self.assertGreater(reads.call_count, 0)
+        self.assertGreater(len(self.models.requests), calls, "a new source is a new fingerprint")
+
+    def test_an_uncached_done_row_is_pending_again_after_a_model_change(self):
+        self.models.empty = True
+        self.run_job()
+        rows = self.store.rows("SELECT fingerprint FROM self_evidence_active ORDER BY position")
+        with self.store.lock, self.store.db:
+            self.store.db.execute("DELETE FROM self_evidence_cache WHERE fingerprint=?", (rows[0]["fingerprint"],))
+        self.models.model = "synthetic-model-2"
+        self.models.requests.clear()
+        result = self.run_job()
+        self.assertEqual(len(self.models.requests), 1, "a failed call is never kept as a result")
+        self.assertEqual((result["coverage"]["reusedMessages"], result["coverage"]["newlyAnalyzedMessages"]), (1, 1))
+        self.assertEqual(len(list(self.evidence.records())), 2)
+
+    def test_an_uncached_done_message_is_restaged_when_the_budget_shrinks(self):
+        self.models.empty = True
+        self.run_job()
+        rows = self.store.rows("SELECT position,message_id,fingerprint FROM self_evidence_active ORDER BY position")
+        with self.store.lock, self.store.db:
+            self.store.db.execute("DELETE FROM self_evidence_cache WHERE fingerprint=?", (rows[0]["fingerprint"],))
+        self.models.context_tokens = 8192
+        self.run_job()
+        after = {row["message_id"]: row for row in self.active_rows()}
+        self.assertEqual(len(after), 2)
+        self.assertNotEqual(after[rows[0]["message_id"]]["fingerprint"], rows[0]["fingerprint"])
+        self.assertEqual((after[rows[1]["message_id"]]["position"], after[rows[1]["message_id"]]["fingerprint"]),
+                         (rows[1]["position"], rows[1]["fingerprint"]))
 
 
 class EvidenceParserTests(unittest.TestCase):
@@ -789,7 +1031,6 @@ class EvidenceParserTests(unittest.TestCase):
         invalid = copy.deepcopy(self.value)
         invalid["tags"].insert(0, "不是对象")
         self.assertEqual(parse_evidence(self.items)(encoded(invalid)), valid)
-        # Omitted domains mean no evidence there; only an answer without any domain is unusable.
         self.assertEqual(parse_evidence(self.items)(encoded({"tags": []})),
                          {"profile": [], "tags": [], "persona": [], "values": []})
         for unusable in ({"messages": []}, {"evidence": []}, "不是JSON"):
@@ -806,7 +1047,7 @@ class EvidenceParserTests(unittest.TestCase):
                  {**self.items[0], "i": 2, "text": "好的"}, {**self.items[0], "i": 3, "text": "我喜欢篮球"}]
         value = {"profile": [], "tags": [tag(2)], "persona": [], "values": [values(0)]}
         result = parse_evidence(items)(encoded(value))
-        self.assertEqual([row["i"] for row in result["tags"]], [1])  # the nearest of two identical lines
+        self.assertEqual([row["i"] for row in result["tags"]], [1])
         self.assertEqual([row["i"] for row in result["values"]], [1])
         for cited, anchored in ((3, 3), (9, 3), (True, 1), (None, 1)):
             with self.subTest(cited=cited):
@@ -833,7 +1074,7 @@ class EvidenceParserTests(unittest.TestCase):
         value = copy.deepcopy(self.value)
         value["tags"].append({**tag(0, "我是INFP", "trait"), "name": "INFP自述", "category": "身份生活"})
         self.assertEqual([row["i"] for row in parse_evidence(self.items)(encoded(value))["tags"]], [0, 0])
-        value["tags"][1]["i"] = 1  # the quote still names message 0
+        value["tags"][1]["i"] = 1
         self.assertEqual([row["i"] for row in parse_evidence(self.items)(encoded(value))["tags"]], [0, 0])
 
     def test_index_only_review_preserves_every_original_identity_and_quote(self):

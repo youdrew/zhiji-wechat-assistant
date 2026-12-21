@@ -347,6 +347,7 @@ async function shellLifecycle() {
     "./settings-window.cjs": { createSettingsWindow: () => disposable },
     "./self-analysis-window.cjs": { createSelfAnalysisWindow: () => disposable },
     "./image-preview.cjs": { createImagePreviews: () => disposable },
+    "./image-transfer.cjs": { createImageTransfer: () => ({ drag: async () => false, release() {} }) },
     "./model-traces-window.cjs": { createModelTracesWindow: () => disposable },
     "./plugin-windows.cjs": { createPluginWindows: () => disposable },
     "./chat-windows.cjs": { createChatWindows: () => disposable },
