@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import type { AcpHandlers, AcpTransport } from "../engine/acp";
 import { harnessCandidates, harnessEnvironment, harnessLayout, type HarnessLaunch } from "../engine/harness";
 import { harnessPatch } from "../engine/harness-run";
-import { patchText } from "../engine/harness-state";
+import { patchText, threadPath } from "../engine/harness-state";
 import { AdvisorRuntime, AdvisorRuntimeError, advisorInputBudget, advisorOutputBudget, type AdvisorRuntimeEvent, type EngineService } from "../engine/runtime";
 
 const SERVICE: EngineService = { id: "svc", protocol: "chat_completions", model: "synthetic-model", url: "http://127.0.0.1:9/s/svc", contextTokens: 65_536, timeoutMs: 60_000 };
@@ -342,4 +342,16 @@ test("DSH is looked for in the override, next to the app, then the user's instal
   assert.equal(child.DSH_AGENTS_HOME, "A");
   assert.equal(child.ELECTRON_RUN_AS_NODE, "1");
   assert.equal(child.ZHIJI_RELAY_SECRET, "s");
+});
+
+test("long Windows install paths use a shorter working directory while keeping discussions separate", () => {
+  const workspace = path.join("root", "a".repeat(184));
+  const scope = "1".repeat(64);
+  const shorter = threadPath(workspace, scope, "win32");
+  assert.ok(shorter.length < 240);
+  assert.equal(path.dirname(shorter), path.join(workspace, "threads"));
+  assert.notEqual(shorter, threadPath(workspace, "2".repeat(64), "win32"));
+  assert.equal(threadPath("work", scope, "win32"), path.join("work", "threads", scope));
+  assert.equal(threadPath(workspace, scope, "linux"), path.join(workspace, "threads", scope));
+  assert.throws(() => threadPath(workspace, "../outside", "win32"));
 });

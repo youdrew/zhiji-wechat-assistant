@@ -11,7 +11,7 @@
   const DEPTHS = { basic: "概括主要信息", standard: "更细致地整理信息", deep: "细致分析并复核判断，耗时较长" };
   const validDepth = value => Object.hasOwn(DEPTHS, value);
   const DEPTH_NAMES = { basic: "基础", standard: "标准", deep: "深度" };
-  const OUTPUTS = ["profile", "tags", "timeline", "persona", "periods", "worldview", "values", "library"];
+  const OUTPUTS = ["profile", "tags", "timeline", "persona", "periods", "attachment", "worldview", "values", "library"];
   // 既有账号未保存过选择时保持原默认五项；时间线只在勾选后运行。
   const DEFAULT_OUTPUTS = ["profile", "tags", "persona", "values", "library"];
   const Charts = window.KyfPersonaCharts;
@@ -21,56 +21,29 @@
       keys: Object.fromEntries(Object.entries(Charts.DIMENSIONS).map(([key, [label]]) => [key, label])) },
     values: { rpc: "self.values", edit: "self.valuesEdit", noun: "三观", keys: { love: "感情观", family: "家庭观", money: "金钱观", plan: "人生规划", core: "价值底色" } } };
   const freshPeriods = (serial = 0) => ({ value: null, serial, detailSerial: 0, pending: false, selected: "", detailKey: "", detail: null, expanded: new Set(), evidencePages: {}, drafts: {}, error: "", edit: null, saving: false });
+  const freshAttachment = (serial = 0) => ({ ...freshPeriods(serial), picker: null });
   const freshOpinion = (serial = 0) => ({ value: null, serial, pending: false, busy: false, drafts: {}, dirty: new Set(), editing: new Set(), expanded: new Set(), evidencePages: {}, notice: "" });
   const selectedOutputs = value => Array.isArray(value) && value.every(key => OUTPUTS.includes(key)) ? OUTPUTS.filter(key => value.includes(key)) : null;
   const state = { context: null, epoch: 0, status: null, statusSerial: 0, statusPending: false, busy: false,
     profileSerial: 0, profileReady: false, profileVersion: null, profileBusy: false, profileStale: false, dirty: false,
-    searchSerial: 0, searching: false, exclusionSerial: 0, exclusionsBusy: false, timer: null, disabled: false,
+    searchSerial: 0, searching: false, exclusionSerial: 0, exclusionsBusy: false, statusDirty: false, disabled: false,
     modelConfigured: null, modelPending: false, modelSerial: 0, tab: "profile",
     draftSerial: 0, draft: null, draftJob: null, analysisDepth: "",
-    turns: [], replying: false, replyError: "", trialSerial: 0, trialTimer: null,
+    turns: [], replying: false, replyError: "", trialSerial: 0, trialWake: null, trialRevision: 0, trialFriends: null, trialFriendsSerial: 0,
     tags: null, tagSerial: 0, tagPending: false, tagBusy: false, tagSelected: "", evidenceSerial: 0, tagUndo: "", tagError: "",
-    analysis: null, analysisSerial: 0, analysisPending: false, analysisBusy: false, analysisAction: "", analysisTimer: null, analysisError: "", deliveredDraft: "",
+    analysis: null, analysisSerial: 0, analysisPending: false, analysisBusy: false, analysisAction: "", analysisDirty: false, analysisError: "", deliveredDraft: "", resultsSignature: "",
     analysisOutputs: [...DEFAULT_OUTPUTS], outputsReady: false, outputsVersion: 0, outputsSettingsSerial: 0, outputsSettingsBusy: false, outputsSettingsLoaded: false,
     menuOpen: false, panelOpen: false, wasRunning: false,
-    opinions: { persona: freshOpinion(), values: freshOpinion() }, chartSelected: { persona: null, values: null }, periods: freshPeriods(), worldview: freshPeriods(),
+    opinions: { persona: freshOpinion(), values: freshOpinion() }, chartSelected: { persona: null, values: null }, periods: freshPeriods(), attachment: freshAttachment(), worldview: freshPeriods(),
     timeline: null, timelineSerial: 0, timelinePending: false, timelineBusy: false, timelineError: "",
     timelineOpen: "", timelineEvidence: {}, timelineFilter: "", timelineImportantOnly: false,
     timelineCollapsed: new Set(), timelineExpanded: new Set(), timelineUnknownOpen: false, timelineTrack: "",
     timelineManage: false, timelineEditing: "", timelineWhen: null, timelineRendering: false,
-    timelineAddType: null, timelineNotice: "", timelineUndoQueued: 0 };
+    timelineAddType: null, timelineNotice: "", timelineUndoQueued: 0, timelineProgress: null };
   const account = () => string(state.context?.account, 240);
+  let trialStickers = [], stickerLoad = 0;
   const scope = () => ({ account: account(), user: string(state.context?.user, 240) });
   const current = (epoch, value) => state.epoch === epoch && account() === value;
-  let judgeShadowSerial = 0;
-  async function loadJudgeShadow() {
-    if (!account() || state.disabled) return;
-    const epoch = state.epoch, original = account(), serial = ++judgeShadowSerial;
-    byId("judgeShadowRefresh").disabled = true;
-    message("judgeShadowSummary", "读取中…");
-    try {
-      const result = await window.kyfHost.rpc("self.judgeShadow", {}, scope());
-      if (!current(epoch, original) || serial !== judgeShadowSerial) return;
-      if (result?.mode !== "shadow" || !object(result.counts) || !Array.isArray(result.engines)) throw new Error("invalid shadow summary");
-      const lines = [`已判断 ${count(result.counts.done) ?? 0} / ${count(result.counts.total) ?? 0} 个窗口`];
-      if (result.counts.error) lines[0] += `，${count(result.counts.error) ?? 0} 个未完成`;
-      for (const group of result.engines) {
-        const positives = count(group.positiveWindows), negatives = count(group.falseNegativeWindows);
-        if (positives === null || negatives === null) continue;
-        const name = `${group.kind === "timeline" ? "时间线" : "本人证据"} · ${group.engine === "systemone" ? "本地判断" : "生成式判断"}`;
-        lines.push(`${name}：漏判 ${negatives} / ${positives}`);
-      }
-      const threshold = result.diagnosticThreshold;
-      const boundary = Number.isFinite(threshold) && threshold >= 0 && threshold <= 1 ? `，诊断分界 ${threshold}` : "";
-      if (result.counts.done) lines.push(`以主模型提取为对照${boundary}。仅记录判断，尚未启用跳过。`);
-      message("judgeShadowSummary", lines.join("；"));
-    } catch {
-      if (current(epoch, original) && serial === judgeShadowSerial) message("judgeShadowSummary", "评估暂时无法读取");
-    } finally {
-      if (current(epoch, original) && serial === judgeShadowSerial) byId("judgeShadowRefresh").disabled = false;
-    }
-  }
-  byId("judgeShadowRefresh").addEventListener("click", () => void loadJudgeShadow());
   function message(id, text) { const node = byId(id); node.textContent = text; node.hidden = !text; }
   function badge(id, text, ready = false) { const node = byId(id); node.textContent = text; node.className = "badge" + (ready ? " ready" : ""); }
   function selectTab(key, focus = false) {
@@ -84,6 +57,7 @@
     byId("tabContent").scrollTop = 0;
     if (key === "build") void loadExclusions();
     if ((key === "trial" || key === "tags") && !state.modelPending) void loadModelStatus();
+    if (key === "trial") void loadTrialFriends();
     if (key === "tags") void loadTags();
     if (key === "timeline") void loadTimeline();
     if (Object.hasOwn(OPINIONS, key)) { void loadOpinion(key); if (key === "values") void loadOpinion("persona"); }
@@ -91,13 +65,27 @@
     if (key === "values") void loadWorldview();
     if (focus) { byId("tab-" + key).focus(); byId("tab-" + key).scrollIntoView?.({ block: "nearest", inline: "nearest" }); }
   }
+  // Only a disabled plugin is "not enabled". plugin-unavailable means its process is (re)starting,
+  // e.g. after it exited during a long sync: the page says so and retries by itself (2026-12-06).
+  const DISABLED = ["plugin-disabled", "disabled"];
+  const RESTARTING = "自我剖析正在重新启动，稍后自动恢复。";
+  let restartTimer = null, restartDelay = 0;
+  function retryAfterRestart() {
+    if (restartTimer) return;
+    restartDelay = Math.min(restartDelay ? restartDelay * 2 : 2000, 30000);
+    restartTimer = setTimeout(() => { restartTimer = null; void loadStatus(); void loadAnalysis(); }, restartDelay);
+  }
+  function restarted() {
+    restartDelay = 0;
+    if (byId("error").textContent === RESTARTING) message("error", "");
+  }
   function friendly(error) {
-    if (["plugin-disabled", "disabled", "plugin-unavailable"].includes(error?.code)) return "自我剖析尚未启用，请在设置的插件管理中启用后重试。";
+    if (DISABLED.includes(error?.code)) return "自我剖析尚未启用，请在设置的插件管理中启用后重试。";
+    if (error?.code === "plugin-unavailable") return RESTARTING;
     if (["context-changed", "account-changed"].includes(error?.code)) return "当前账号已切换，请在新账号下重试。";
     if (error?.code === "unknown-method") return "当前软件暂不支持此操作，请更新后重试。";
     return string(error?.message, 500) || "操作暂未完成，请稍后重试。";
   }
-  function cancelTimer() { if (state.timer !== null) clearTimeout(state.timer); state.timer = null; }
   function semanticStatus(value) {
     const embedding = object(value?.embedding) ? value.embedding : {}, retrieval = object(value?.retrieval) ? value.retrieval : {};
     const indexed = count(retrieval.indexedSamples), pending = count(retrieval.pendingSamples);
@@ -112,12 +100,10 @@
     const samples = count(value?.coverage?.sampleCount) ?? count(value?.build?.sampleCount) ?? 0;
     return value?.build?.state === "complete" && samples > 0 && semantic.present && !semantic.complete ? "semantic" : "incremental";
   }
-  function schedule() {
-    cancelTimer();
-    if (state.analysis?.state === "running") return;
-    const semantic = semanticStatus(state.status);
-    if (state.disabled || !account() || !(state.status?.build?.state === "running" || state.status?.build?.stopping || semantic.active || semantic.stopping || ["downloading", "loading"].includes(semantic.embedding.state))) return;
-    state.timer = setTimeout(() => { state.timer = null; void loadStatus(); }, 1800);
+  function flushStatus() {
+    if (state.statusDirty && !state.busy && !state.statusPending) {
+      state.statusDirty = false; void loadStatus();
+    }
   }
   function validStatus(value) {
     return object(value) && value.account === account() && object(value.source) && object(value.build) &&
@@ -173,7 +159,8 @@
     byId("query").placeholder = samples ? "输入一个情境，检索你过去的回复" : "从顶部开始分析后即可检索";
     byId("search").disabled = !available || samples === 0 || state.searching || state.busy;
     byId("trialInput").disabled = !available || samples === 0;
-    byId("trialSend").disabled = !available || samples === 0 || state.replying;
+    // As in a chat, the friend can keep writing while a reply is being typed.
+    byId("trialSend").disabled = !available || samples === 0;
     byId("clearTrial").disabled = !state.turns.length && !state.replying && !state.replyError;
     byId("chatEmpty").textContent = samples ? "以好友身份发消息，看看你会怎么回" : "从顶部开始分析，整理表达样本后即可试用";
     renderAnalysis();
@@ -225,11 +212,11 @@
   }
   function renderProfile() {
     const editable = !!account() && state.profileReady && !state.disabled;
+    byId("profileLoading").hidden = !account() || state.profileReady || !state.profileBusy;
     byId("background").disabled = !editable || state.profileBusy;
     byId("style").disabled = !editable || state.profileBusy;
     byId("saveProfile").disabled = !editable || !state.dirty || state.profileBusy;
-    byId("draftProfile").hidden = byId("pauseDraft").hidden = byId("draftProgress").hidden = true;
-    byId("draftProfile").disabled = !account() || state.analysisBusy || state.analysis?.state === "running";
+    byId("pauseDraft").hidden = byId("draftProgress").hidden = true;
     byId("pauseDraft").disabled = state.analysisBusy;
     byId("reloadProfile").disabled = !account() || state.profileBusy || state.disabled;
     byId("reloadProfile").hidden = !state.profileStale;
@@ -242,13 +229,14 @@
       const value = await window.kyfHost.rpc("self.status", {}, scope());
       if (!current(epoch, original) || serial !== state.statusSerial) return;
       if (!validStatus(value)) throw new Error("知识库状态暂时无法读取，请刷新重试。");
-      state.status = value; message("error", "");
+      state.status = value; message("error", ""); restartDelay = 0;
     } catch (error) {
       if (!current(epoch, original) || serial !== state.statusSerial) return;
-      state.disabled = ["plugin-disabled", "disabled", "plugin-unavailable"].includes(error?.code);
+      state.disabled = DISABLED.includes(error?.code);
       message("error", friendly(error));
+      if (error?.code === "plugin-unavailable") retryAfterRestart();
     } finally {
-      if (current(epoch, original) && serial === state.statusSerial) { state.statusPending = false; render(); schedule(); }
+      if (current(epoch, original) && serial === state.statusSerial) { state.statusPending = false; render(); flushStatus(); }
     }
   }
   async function loadProfile() {
@@ -295,41 +283,33 @@
   function clearDraft() {
     state.draftSerial++; state.draft = null; state.draftJob = null;
     byId("draftProgress").hidden = true; byId("draftPanel").hidden = true;
-    byId("draftCoverage").hidden = true;
+    byId("analysisCoverage").hidden = true;
   }
+  // The progress panel ends with how much of the user's own text is covered, plus any known reading gap.
+  // Bookkeeping (batches, reuse counts, the read snapshot) is left out: it changes nothing the user can do.
   function renderDraftCoverage(job) {
     const c = object(job.coverage) ? job.coverage : null;
     if (!c) return;
     const n = key => count(c[key]) ?? 0;
     const gaps = Array.isArray(c.gaps) ? c.gaps.filter(item => object(item) && count(item.count) > 0) : [];
-    const unfinished = job.state === "done" && (n("analyzedMessages") < n("ownMessages") || n("analyzedParts") < n("totalParts"));
-    const partial = unfinished || n("failedConversations") > 0 || n("unreadMessages") > 0 || c.directoryPartial === true || gaps.length > 0;
-    byId("draftCoverage").hidden = false;
-    byId("draftCoverageTitle").textContent = job.state === "done" ? partial ? "已完成可读部分 · 仍有读取缺口" : "本地可读文字已分析完成" : "本地累计覆盖范围";
-    const conversations = c.catalogComplete === true ? String(n("conversations")) : "总量待确认";
-    byId("draftReadCoverage").textContent = `本地累计已读取 ${n("readConversations")} / ${conversations} 个聊天，${n("messagesRead")} 条双方消息；保存 ${n("ownMessages")} 条本人文字（私聊 ${n("privateMessages")}，群聊 ${n("groupMessages")}${n("externalMessages") ? `，外部聊天 ${n("externalMessages")}` : ""}）。`;
-    const own = c.catalogComplete === true && n("readConversations") + n("failedConversations") >= n("conversations") ? String(n("ownMessages")) : `${n("ownMessages")}（读取中，总量待确认）`;
-    const parts = n("totalParts") > 0 ? `；长消息分段 ${n("analyzedParts")} / ${n("totalParts")}` : "";
-    const reused = count(c.reusedMessages), newlyAnalyzed = count(c.newlyAnalyzedMessages);
-    const reuse = reused !== null && newlyAnalyzed !== null ? `；复用已有分析 ${reused} 条，本轮新分析 ${newlyAnalyzed} 条` : "";
-    byId("draftModelCoverage").textContent = `累计已分析 ${n("analyzedMessages")} / ${own} 条本人文字${parts}${reuse}。`;
-    message("draftBatchCoverage", count(job.batchesDone) !== null ? `已完成 ${job.batchesDone} 批分析${validDepth(job.depth) ? ` · ${job.depth === "deep" ? "深度" : job.depth === "standard" ? "标准" : "基础"}档` : ""}。` : "");
+    const own = n("ownMessages"), analyzed = Math.min(n("analyzedMessages"), own), parts = n("totalParts"), partsDone = Math.min(n("analyzedParts"), parts);
+    const text = !own ? "" : analyzed >= own && partsDone >= parts ? `本人文字 ${own} 条，已全部分析` :
+      `本人文字已分析 ${analyzed} / ${own} 条${parts && partsDone < parts ? `，长消息分段 ${partsDone} / ${parts}` : ""}`;
+    byId("analysisCoverageText").textContent = text;
     const gapLabels = { conversation: "聊天未能读取", "conversation-failed": "聊天未能读取", "unreadable-conversations": "聊天未能读取", failedConversations: "聊天未能读取", unreadMessages: "原始消息未能读取", "unread-messages": "原始消息未能读取", "directory-unread-messages": "目录记录的原始消息未能读取", skipped: "原始消息未能读取", "skipped-messages": "原始消息未能读取", shard: "历史文件未能读取", "failed-shards": "历史文件未能读取", unresolved: "历史记录未能识别", "unresolved-tables": "历史记录未能识别", "sequence-gap": "消息序号缺口", "noncontiguous-messages": "消息分页不连续", "partial-conversations": "聊天历史读取不完整", directory: "聊天目录不完整", "directory-partial": "聊天目录不完整", "external-unreadable": "外部聊天未能读取" };
     const lines = gaps.map(item => `${gapLabels[item.kind] || "其他读取缺口"}：${item.count}`);
     if (n("failedConversations") > 0 && !gaps.some(item => /conversation/i.test(item.kind))) lines.push(`${n("failedConversations")} 个聊天未能读取`);
-    if (n("unreadMessages") > 0 && !gaps.some(item => /skipped|unread/i.test(item.kind))) lines.push(`${n("unreadMessages")} 条原始消息未能读取（本人文字数量未知）`);
-    if (c.directoryPartial === true && !gaps.some(item => /directory/i.test(item.kind))) lines.push("聊天目录不完整，实际总量未知");
-    if (unfinished) lines.push("仍有本人文字或长消息分段未完成模型分析");
-    if (n("excludedMessages") > 0) lines.push(`非文字或无法确认归属等未参与：${n("excludedMessages")} 条`);
-    message("draftGaps", lines.length ? lines.join("；") + "。" : "");
+    if (n("unreadMessages") > 0 && !gaps.some(item => /skipped|unread/i.test(item.kind))) lines.push(`${n("unreadMessages")} 条原始消息未能读取`);
+    if (c.directoryPartial === true && !gaps.some(item => /directory/i.test(item.kind))) lines.push("聊天目录不完整");
+    message("analysisGaps", lines.length ? lines.join("；") + "。" : "");
+    byId("analysisCoverage").hidden = !text && !lines.length;
   }
   function renderDraftProgress(job) {
     state.draftJob = job;
     const done = count(job.done), total = count(job.total), progress = byId("draftProgress");
     progress.hidden = true;
     if (job.phase !== "reading" && total > 0 && done !== null) { progress.max = total; progress.value = Math.min(done, total); } else progress.removeAttribute("value");
-    const labels = { reading: "正在同步聊天中的本人文字…", extracting: "正在分批分析尚未处理的本人文字…", reviewing: "正在复核本批分析…", merging: "正在分层汇总与交叉核对…", writing: "正在整理初稿…" };
-    message("profileMessage", labels[job.phase] || "正在分析本人文字…");
+    message("profileMessage", "");
     renderDraftCoverage(job); renderProfile();
   }
   function showDraftField(key, value) {
@@ -352,15 +332,15 @@
     byId("draftPanel").hidden = byId("draftBackgroundBlock").hidden && byId("draftStyleBlock").hidden;
     state.dirty = true; message("profileMessage", "已替换为初稿，修改后保存。"); renderProfile();
   }
-  function cancelAnalysisTimer() { if (state.analysisTimer !== null) clearTimeout(state.analysisTimer); state.analysisTimer = null; }
-  function scheduleAnalysis() {
-    cancelAnalysisTimer();
-    if (account() && !state.disabled && state.analysis?.state === "running") state.analysisTimer = setTimeout(() => { state.analysisTimer = null; void loadAnalysis(); }, 1500);
+  function flushAnalysis() {
+    if (state.analysisDirty && !state.analysisBusy && !state.analysisPending) {
+      state.analysisDirty = false; void loadAnalysis();
+    }
   }
   function stepProgress(step) {
     const value = object(step?.progress) ? { ...step, ...step.progress } : step || {}, done = count(value.done), total = count(value.total);
     const units = { chats: "个聊天", conversations: "个聊天", messages: "条", batches: "批", samples: "个样本", parts: "段" };
-    const defaults = { history: "个聊天", library: "个聊天", evidence: "条", profile: "条", tags: "条", "timeline-extract": "条", timeline: "批", persona: "条", periods: "题", worldview: "题", values: "条", semantic: "个样本" };
+    const defaults = { history: "个聊天", library: "个聊天", evidence: "条", profile: "条", tags: "条", "timeline-extract": "条", timeline: "批", persona: "条", periods: "题", attachment: "题", worldview: "题", values: "条", semantic: "个样本" };
     const rawUnit = string(value.unit, 20), unit = rawUnit ? Object.hasOwn(units, rawUnit) ? units[rawUnit] : rawUnit : Object.hasOwn(defaults, step?.key) ? defaults[step.key] : "";
     return { done, total, unit, known: done !== null && total > 0 && done <= total,
       text: done !== null && total > 0 && done <= total ? `${done} / ${total}${unit ? " " + unit : ""}` : done > 0 ? `已处理 ${done}${unit ? " " + unit : ""}` : "" };
@@ -392,9 +372,10 @@
     byId("analysisDepthSettings").textContent = DEPTH_NAMES[state.analysisDepth] || "插件设置";
     byId("analysisDepthSettings").title = state.analysisDepth ? DEPTHS[state.analysisDepth] + "；在插件设置中更改" : "在插件设置中更改";
     // Steps a run skips never execute, so the progress overlay lists only the work this run actually does.
-    const steps = (run?.steps || []).filter(step => object(step) && step.state !== "skipped"), active = steps.find(step => step.state === "running" && step.key === run?.phase) || steps.find(step => step.state === "running");
+    // An item left out of the last run is still listed while nothing runs, so it can be run on its own.
+    const steps = (run?.steps || []).filter(step => object(step) && (step.state !== "skipped" || !running && OUTPUTS.includes(step.key))), active = steps.find(step => step.state === "running" && step.key === run?.phase) || steps.find(step => step.state === "running");
     const labels = { idle: "", running: active ? string(active.title, 100) : "正在分析", done: "分析完成", partial: "部分步骤未完成", paused: "已暂停", interrupted: "分析已中断" };
-    byId("analysisRun").textContent = running ? "正在分析…" : ["paused", "interrupted", "partial"].includes(run?.state) ? "继续分析" : run?.state === "done" ? "更新分析" : "开始分析";
+    byId("analysisRun").textContent = running ? "正在分析…" : ["paused", "interrupted", "partial"].includes(run?.state) ? "继续分析" : run?.state === "done" ? "立即更新" : "开始分析";
     byId("analysisRun").disabled = !available || running || state.analysisBusy || state.outputsSettingsBusy || !state.outputsReady || !state.analysisOutputs.length;
     const choosing = !available || running || state.analysisBusy || state.outputsSettingsBusy;
     byId("analysisSplit").hidden = running; byId("analysisMenuToggle").disabled = choosing;
@@ -414,14 +395,14 @@
     state.wasRunning = running;
     byId("analysisStatus").hidden = byId("analysisMessage").hidden; byId("analysisStatus").disabled = !steps.length;
     byId("analysisPanel").hidden = !state.panelOpen || !steps.length; byId("analysisStatus").setAttribute("aria-expanded", String(!byId("analysisPanel").hidden));
-    const states = { pending: "等待", running: "进行中", done: "完成", error: "未完成", paused: "已暂停" };
+    const states = { pending: "等待", running: "进行中", done: "完成", error: "未完成", paused: "已暂停", skipped: "" };
     // Each step stays one short line; counts and diagnostics live in its tooltip, and only a running step shows a live count.
     byId("analysisSteps").replaceChildren(...steps.map(step => {
       const item = element("li", "analysis-step " + (Object.hasOwn(states, step.state) ? step.state : "pending"), "");
       item.appendChild(element("span", "step-title", string(step.title, 100) || "分析步骤"));
-      item.appendChild(element("span", "step-state", states[step.state] || "等待"));
-      const action = stepAction(step.key);
-      if (action) { const button = element("button", "link step-action" + (step.stopping ? " stopping" : ""), step.stopping ? "正在暂停…" : action === "pause" ? "暂停" : "继续"); button.type = "button"; button.id = `analysisStep${action === "pause" ? "Pause" : "Resume"}-${step.key}`; button.setAttribute("aria-label", `${action === "pause" ? "暂停" : "继续"}${string(step.title, 100) || "此项分析"}`); button.disabled = !available || state.analysisBusy || state.outputsSettingsBusy || run?.stopping === true || step.stopping === true; button.addEventListener("click", () => { void analysisCall(action === "pause", step.key); }); item.appendChild(button); }
+      item.appendChild(element("span", "step-state", Object.hasOwn(states, step.state) ? states[step.state] : "等待"));
+      const action = stepAction(step.key), verb = { pause: "暂停", resume: "继续", run: "运行" }[action];
+      if (action) { const button = element("button", "link step-action" + (step.stopping ? " stopping" : ""), step.stopping ? "正在暂停…" : verb); button.type = "button"; button.id = `analysisStep${action[0].toUpperCase() + action.slice(1)}-${step.key}`; button.setAttribute("aria-label", `${verb}${string(step.title, 100) || "此项分析"}`); button.disabled = !available || state.analysisBusy || state.outputsSettingsBusy || run?.stopping === true || step.stopping === true; button.addEventListener("click", () => { void analysisCall(action === "pause", step.key); }); item.appendChild(button); }
       const progress = stepProgress(step), live = running && step.state === "running";
       if (live && progress.text) item.appendChild(element("span", "step-metric", progress.text));
       let reading = "";
@@ -448,10 +429,14 @@
   const stepOutput = key => key === "semantic" ? "library" : key === "timeline-extract" ? "timeline" : key;
   function stepAction(key) {
     const run = state.analysis, step = run?.steps?.find(item => item?.key === key), output = stepOutput(key);
-    if (!OUTPUTS.includes(output) || !step || step.state === "skipped" || !(selectedOutputs(run.outputs) || state.analysisOutputs).includes(output)) return "";
+    if (!OUTPUTS.includes(output) || !step) return "";
+    // While nothing runs, every analysis item can be run (again) on its own, as in the 分析内容 menu.
+    const runnable = run.state !== "running" && OUTPUTS.includes(key);
+    if (step.state === "skipped" || !(selectedOutputs(run.outputs) || state.analysisOutputs).includes(output)) return runnable ? "run" : "";
     if (step.state === "paused" || run.pausedOutputs?.includes(output) && step.state !== "done") return "resume";
     if (run.state === "running" && ["pending", "running"].includes(step.state)) return "pause";
-    return ["paused", "partial", "interrupted"].includes(run.state) && ["pending", "running", "error"].includes(step.state) ? "resume" : "";
+    if (["paused", "partial", "interrupted"].includes(run.state) && ["pending", "running", "error"].includes(step.state)) return "resume";
+    return runnable ? "run" : "";
   }
   function acceptAnalysis(run, outputsVersion = state.outputsVersion, explicit = false) {
     const ended = state.analysis?.state === "running" && run.state !== "running";
@@ -462,6 +447,10 @@
     if (ended) void loadAnalysisSettings();
   }
   function refreshAnalysisResults() { void loadStatus(); void loadDraftState(); void loadTags(); for (const kind of Object.keys(OPINIONS)) void loadOpinion(kind); void loadPeriods(); void loadWorldview(); }
+  // A running analysis reports progress many times a second. Reloading every result view on
+  // each event is ten requests the plugin answers under its store lock, and that is what made
+  // an open page slow the run down; the views only change when a step changes state.
+  function resultsSignature(run) { return run.state + "|" + (run.steps || []).map(step => step.key + ":" + step.state).join(","); }
   async function loadAnalysis() {
     if (!account() || state.disabled || state.analysisBusy || state.analysisPending) return;
     const epoch = state.epoch, original = account(), serial = ++state.analysisSerial, outputsVersion = state.outputsVersion;
@@ -470,13 +459,20 @@
       const run = await window.kyfHost.rpc("self.analysisStatus", {}, scope());
       if (!current(epoch, original) || serial !== state.analysisSerial) return;
       if (!validAnalysis(run)) throw new Error("分析状态暂时无法读取，请重试。");
-      acceptAnalysis(run, outputsVersion); state.analysisError = ""; if (run.state !== "idle") refreshAnalysisResults();
-    } catch (error) { if (current(epoch, original) && serial === state.analysisSerial) state.analysisError = friendly(error); }
-    finally { if (current(epoch, original) && serial === state.analysisSerial) { state.analysisPending = false; renderAnalysis(); scheduleAnalysis(); } }
+      const signature = resultsSignature(run), changed = signature !== state.resultsSignature;
+      state.resultsSignature = signature;
+      acceptAnalysis(run, outputsVersion); state.analysisError = ""; restarted();
+      if (run.state !== "idle" && (changed || run.state !== "running")) refreshAnalysisResults();
+    } catch (error) {
+      if (!current(epoch, original) || serial !== state.analysisSerial) return;
+      // The banner already says the plugin is restarting; the run status keeps its last known state.
+      if (error?.code === "plugin-unavailable") retryAfterRestart(); else state.analysisError = friendly(error);
+    }
+    finally { if (current(epoch, original) && serial === state.analysisSerial) { state.analysisPending = false; renderAnalysis(); flushAnalysis(); } }
   }
   async function analysisCall(pausing = false, stepKey = "") {
     const output = stepOutput(stepKey);
-    if (!account() || state.disabled || state.analysisBusy || state.outputsSettingsBusy || stepKey && stepAction(stepKey) !== (pausing ? "pause" : "resume") || !pausing && !output && (!state.outputsReady || state.analysis?.state === "running")) return;
+    if (!account() || state.disabled || state.analysisBusy || state.outputsSettingsBusy || stepKey && !(pausing ? ["pause"] : ["resume", "run"]).includes(stepAction(stepKey)) || !pausing && !output && (!state.outputsReady || state.analysis?.state === "running")) return;
     const outputs = output ? [output] : [...state.analysisOutputs];
     if (!pausing && !outputs.length) return;
     const background = byId("background").value, style = byId("style").value;
@@ -485,17 +481,18 @@
     // Continuing one item always goes through analysisResume, which starts that item alone without replacing the saved choices.
     const resuming = !pausing && !!output, resumeParams = state.analysis?.state === "running" ? { output } : { output, ...profile };
     const epoch = state.epoch, original = account(), serial = ++state.analysisSerial;
-    state.analysisBusy = true; state.analysisAction = pausing && !output ? "pause" : ""; state.analysisPending = false; state.analysisError = ""; cancelAnalysisTimer(); renderAnalysis();
+    state.analysisBusy = true; state.analysisAction = pausing && !output ? "pause" : ""; state.analysisPending = false; state.analysisError = ""; renderAnalysis();
     try {
       const run = await window.kyfHost.rpc(pausing ? "self.analysisPause" : resuming ? "self.analysisResume" : "self.analyze", pausing ? output ? { output } : {} : resuming ? resumeParams : params, scope());
       if (!current(epoch, original) || serial !== state.analysisSerial) return;
       if (!validAnalysis(run)) throw new Error("分析任务状态暂时无法确认，请重新查看。");
+      state.resultsSignature = resultsSignature(run);
       acceptAnalysis(run, state.outputsVersion, true); refreshAnalysisResults();
     } catch (error) {
       if (!current(epoch, original) || serial !== state.analysisSerial) return;
       if (error?.code === "api-not-configured") { state.modelConfigured = false; renderModel(); }
       state.analysisError = friendly(error);
-    } finally { if (current(epoch, original) && serial === state.analysisSerial) { state.analysisBusy = false; state.analysisAction = ""; renderAnalysis(); scheduleAnalysis(); } }
+    } finally { if (current(epoch, original) && serial === state.analysisSerial) { state.analysisBusy = false; state.analysisAction = ""; renderAnalysis(); flushAnalysis(); } }
   }
   async function loadAnalysisSettings() {
     if (!account() || state.disabled) return;
@@ -537,7 +534,7 @@
   async function mutate(method, params = {}) {
     if (!account() || state.busy || state.disabled) return;
     const epoch = state.epoch, original = account();
-    state.busy = true; state.statusSerial++; state.statusPending = false; cancelTimer(); render(); message("error", "");
+    state.busy = true; state.statusSerial++; state.statusPending = false; render(); message("error", "");
     if (method === "self.reset") { state.searchSerial++; state.exclusionSerial++; state.exclusionsBusy = false; byId("samples").replaceChildren(); byId("query").value = ""; state.searching = false; }
     try {
       const value = await window.kyfHost.rpc(method, params, scope());
@@ -548,7 +545,7 @@
       if (method === "self.reset") { byId("excludedSamples").replaceChildren(); byId("exclusionsPanel").hidden = true; message("searchMessage", ""); }
       return true;
     } catch (error) { if (current(epoch, original)) message("error", friendly(error)); return false; }
-    finally { if (current(epoch, original)) { state.busy = false; render(); schedule(); } }
+    finally { if (current(epoch, original)) { state.busy = false; render(); flushStatus(); } }
   }
   function element(tag, className, text) { const node = document.createElement(tag); node.className = className; node.textContent = text; return node; }
   function sampleCard(source, excluded = false, editable = true) {
@@ -616,18 +613,53 @@
     } catch (error) { if (current(epoch, original) && serial === state.searchSerial) message("searchMessage", friendly(error)); }
     finally { if (current(epoch, original) && serial === state.searchSerial) { state.searching = false; render(); } }
   }
-  function cancelTrialTimer() { if (state.trialTimer !== null) clearTimeout(state.trialTimer); state.trialTimer = null; }
+  function wakeTrial() {
+    state.trialRevision++;
+    const resume = state.trialWake; state.trialWake = null; resume?.();
+  }
+  // Added 2026-12-14: the trial may speak as one chosen friend, whose real chat the reply agent then reads.
+  async function loadTrialFriends() {
+    if (!account() || state.trialFriends) return;
+    const epoch = state.epoch, original = account(), serial = ++state.trialFriendsSerial;
+    try {
+      const value = await window.kyfHost.rpc("self.trialFriends", {}, scope());
+      if (!current(epoch, original) || serial !== state.trialFriendsSerial || !Array.isArray(value?.friends)) return;
+      const byLabel = new Map(), counts = new Map(), list = byId("trialFriendList");
+      const friends = value.friends.filter(item => object(item) && typeof item.user === "string" && typeof item.name === "string");
+      for (const item of friends) counts.set(item.name, (counts.get(item.name) || 0) + 1);
+      list.replaceChildren(...friends.map(item => {
+        const label = counts.get(item.name) > 1 ? `${item.name}（${item.user.slice(-6)}）` : item.name;
+        byLabel.set(label, item.user);
+        const option = document.createElement("option"); option.value = label; return option;
+      }));
+      state.trialFriends = byLabel;
+    } catch { /* the trial still works without a friend */ }
+  }
+  // undefined: a typed name that matches no friend.
+  function trialFriend() {
+    const label = byId("trialFriend").value.trim();
+    return !label ? null : state.trialFriends?.get(label);
+  }
   function renderChat() {
     // Consecutive messages from one side share an avatar, as in a WeChat chat window.
     const log = byId("chatLog"), groups = [];
     for (const turn of state.turns) {
-      if (groups.at(-1)?.from === turn.from) groups.at(-1).bubbles.push(element("p", "bubble", turn.text));
-      else groups.push({ from: turn.from, bubbles: [element("p", "bubble", turn.text)] });
+      if (turn.from === "note") { groups.push({ from: "note", bubbles: [element("p", "chat-note", turn.text)] }); continue; }
+      const bubble = element("p", "bubble", turn.sticker ? "" : turn.text);
+      if (turn.sticker) {
+        const image = document.createElement("img");
+        image.className = "trial-sticker-image"; image.alt = turn.sticker.caption; image.src = turn.sticker.url;
+        bubble.appendChild(image);
+      }
+      const parts = turn.quote ? [bubble, element("p", "bubble-quote", "好友：" + turn.quote)] : [bubble];
+      if (groups.at(-1)?.from === turn.from) groups.at(-1).bubbles.push(...parts);
+      else groups.push({ from: turn.from, bubbles: parts });
     }
     const status = state.replying ? element("p", "bubble pending", "正在输入…") : state.replyError ? element("p", "bubble failed", state.replyError) : null;
     if (status) { if (groups.at(-1)?.from === "me") groups.at(-1).bubbles.push(status); else groups.push({ from: "me", bubbles: [status] }); }
     const empty = byId("chatEmpty"); empty.hidden = groups.length > 0;
     log.replaceChildren(empty, ...groups.map(group => {
+      if (group.from === "note") return group.bubbles[0];
       const row = element("div", "turn " + group.from, ""), bubbles = element("div", "bubbles", "");
       row.appendChild(element("span", "turn-avatar", group.from === "me" ? "我" : "友"));
       for (const bubble of group.bubbles) bubbles.appendChild(bubble);
@@ -636,32 +668,63 @@
     log.scrollTop = log.scrollHeight;
   }
   function clearTrial() {
-    state.trialSerial++; cancelTrialTimer();
-    Object.assign(state, { turns: [], replying: false, replyError: "" });
+    state.trialSerial++; wakeTrial();
+    stickerLoad++;
+    trialStickers = [];
+    byId("trialStickerChoices").replaceChildren();
+    byId("trialStickerFiles").value = "";
+    byId("trialStickerStatus").textContent = "";
+    Object.assign(state, { turns: [], replying: false, replyError: "", replyAgain: false });
+    byId("trialStickerPanel").hidden = true; renderStickerToggle();
     message("trialMessage", ""); renderChat(); render();
   }
-  async function sendTrial() {
-    if (!account() || state.replying || byId("trialSend").disabled) return;
-    // 换行分条：一次输入按行拆成连续几条好友消息，和真实聊天里对方连发一样。
-    const texts = byId("trialInput").value.split("\n").map(item => item.trim()).filter(Boolean);
-    if (!texts.length) { byId("trialInput").focus(); return; }
+  // One send is one friend message, as in a chat window (Shift + Enter keeps a line break). Messages
+  // sent while a reply is being written get their own reply once it arrives.
+  function sendTrial() {
+    if (!account() || byId("trialSend").disabled) return;
+    const text = byId("trialInput").value.trim();
+    if (!text) { byId("trialInput").focus(); return; }
+    if (trialFriend() === undefined) { message("trialMessage", state.trialFriends ? "没有找到这位好友，请从列表里选，或清空后不选好友。" : "好友列表还没读到，请稍后再试，或清空后不选好友。"); return; }
+    state.turns.push({ from: "friend", text: string(text, 1000) });
+    byId("trialInput").value = ""; message("trialMessage", "");
+    if (state.replying) { state.replyAgain = true; renderChat(); render(); return; }
+    void requestReply();
+  }
+  async function requestReply() {
     const epoch = state.epoch, original = account(), serial = ++state.trialSerial;
-    for (const text of texts) state.turns.push({ from: "friend", text: string(text, 1000) });
-    byId("trialInput").value = "";
-    Object.assign(state, { replying: true, replyError: "" }); message("trialMessage", ""); renderChat(); render();
+    Object.assign(state, { replying: true, replyError: "", replyAgain: false }); renderChat(); render();
     const live = () => current(epoch, original) && serial === state.trialSerial;
     try {
-      let job = await window.kyfHost.rpc("self.reply", { messages: state.turns.slice(-MAX_TURNS) }, scope());
+      const stickers = trialStickers.filter(item => item.caption.trim()).map(item => ({ ...item }));
+      const sent = state.turns.filter(turn => turn.from !== "note").slice(-MAX_TURNS), friend = trialFriend();
+      const turns = sent.map(({ from, text }) => ({ from, text }));
+      let job = await window.kyfHost.rpc("self.reply", { messages: turns, ...(friend ? { user: friend } : {}),
+        ...(stickers.length ? { stickers: stickers.map(({ key, caption }) => ({ key, caption })) } : {}) }, scope());
       const id = job?.id;
+      let checked = -1;
       while (live() && object(job) && job.state === "running" && job.id === id) {
-        await new Promise(resolve => { state.trialTimer = setTimeout(() => { state.trialTimer = null; resolve(); }, 1000); });
+        if (checked === state.trialRevision) await new Promise(resolve => { state.trialWake = resolve; });
+        checked = state.trialRevision;
         if (!live()) return;
         job = await window.kyfHost.rpc("self.replyStatus", {}, scope());
       }
       if (!live()) return;
+      if (job?.id === id && job.state === "done" && job.engine === "single" && job.engineFallback) message("trialMessage", "Agent 这轮没跑通，改用单次生成回复。");
+      if (job?.id === id && job.state === "done" && job.result?.skip === true) {
+        const reason = string(job.result.reason, 200);
+        state.turns.push({ from: "note", text: (job.handedToOwner ? "这轮会交给你本人回复" : "这轮不回") + (reason ? "：" + reason : "") });
+        return;
+      }
       const messages = job?.id === id && job.state === "done" && Array.isArray(job.result?.messages) ? job.result.messages.filter(item => typeof item === "string" && item.trim()) : [];
-      if (!messages.length) { state.replyError = job?.state === "error" && string(job.error, 200) || "回复生成未完成，请重试。"; return; }
-      for (const item of messages.slice(0, 6)) state.turns.push({ from: "me", text: string(item, 500) });
+      const sticker = job?.id === id && job.state === "done" && stickers.find(item => item.key === job.result?.stickerKey);
+      if (!messages.length && !sticker) { state.replyError = job?.state === "error" && string(job.error, 200) || "回复生成未完成，请重试。"; return; }
+      // quotes[i] is the 1-based position, among the turns sent, of the friend line the i-th text quotes.
+      const quotes = Array.isArray(job.result.quotes) ? job.result.quotes : [];
+      messages.slice(0, 6).forEach((item, index) => {
+        const quoted = Number.isInteger(quotes[index]) ? sent[quotes[index] - 1] : null;
+        state.turns.push({ from: "me", text: string(item, 500), ...(quoted?.from === "friend" ? { quote: string(quoted.text, 200) } : {}) });
+      });
+      if (sticker) state.turns.push({ from: "me", text: "[表情包] " + sticker.caption, sticker });
       // The left pane shows what this reply drew on, replacing any earlier search.
       if (Array.isArray(job.sources)) {
         state.searchSerial++; state.searching = false;
@@ -673,7 +736,13 @@
       if (!live()) return;
       if (error?.code === "api-not-configured") { state.modelConfigured = false; renderModel(); }
       state.replyError = friendly(error);
-    } finally { if (live()) { state.replying = false; renderChat(); render(); } }
+    } finally {
+      if (live()) {
+        state.replying = false;
+        if (state.replyAgain) { void requestReply(); return; }
+        renderChat(); render();
+      }
+    }
   }
   const TAG_PHASES = { reading: "正在读取聊天", extracting: "正在提取标签", merging: "正在合并重复标签" };
   const TAG_LEVELS = ["confirmed", "strong", "possible"];
@@ -733,15 +802,9 @@
     if (!progress.hidden && done !== null) { progress.max = total; progress.value = Math.min(done, total); } else progress.removeAttribute("value");
     byId("tagsStatus").hidden = !text && progress.hidden;
     byId("tagsReview").hidden = run.needsReview !== true;
-    const empty = !!value && !tags.length && !running, resumable = ["paused", "failed"].includes(run.state);
+    const empty = !!value && !tags.length && !running;
     byId("tagsEmpty").hidden = !empty;
     byId("tagsEmptyText").textContent = run.state === "complete" ? "没有找到标签，可以手动添加" : "从顶部开始分析，区分聊天中的提及、参与、兴趣与个人特征";
-    byId("tagsStart").textContent = resumable ? "继续分析" : run.state === "complete" ? "重新检查" : "分析标签";
-    byId("tagsStart").disabled = !available || state.tagBusy;
-    byId("tagsRun").hidden = !value || empty;
-    byId("tagsRun").textContent = running ? "暂停" : resumable ? "继续" : "更新";
-    byId("tagsRun").disabled = !available || state.tagBusy || run.stopping === true;
-    byId("tagsRun").hidden = byId("tagsStart").hidden = true;
     byId("addTag").disabled = !available || state.tagBusy || !value;
     byId("saveTag").disabled = !available || state.tagBusy;
     const select = byId("tagCategory");
@@ -816,39 +879,28 @@
   const TL_STATUS_SHORT = { occurred: "", planned: "计划", cancelled: "已取消", uncertain: "待判断" };
   const TL_LEVELS = { confirmed: "已确认", strong: "较可靠", possible: "可能" };
   const TL_KINDS = { point: "事件", start: "开始", end: "结束", state: "状态" };
-  const TL_COLORS = ["#07c160", "#576b95", "#c2841c", "#b05a4a", "#7f77dd", "#3d8f8a", "#9a6fb0", "#7b8a4e"];
+  // 总览图、时间输入和时间段命名在 plugin-sdk/web/timeline.js，与知己分析共用。
+  const Timeline = window.KyfTimeline;
+  const TL_COLORS = Timeline.COLORS;
   const validTimeline = value => object(value) && Array.isArray(value.events) && Array.isArray(value.periods) &&
     Array.isArray(value.tracks) && typeof value.version === "number";
   const trackColor = name => (state.timeline?.tracks || []).find(track => track.name === name)?.color || TL_COLORS[0];
   const trackNames = () => (state.timeline?.tracks || []).map(track => track.name);
-  const hasMonth = event => ["day", "month", "season"].includes(event.precision);
+  const hasMonth = Timeline.hasMonth;
   const monthLabel = event => Number.isFinite(event.startMs) && hasMonth(event) ? `${new Date(event.startMs).getMonth() + 1}月` : "—";
   const fullDate = ms => new Date(ms).toLocaleDateString("zh-CN");
   const isImportant = event => event.importance === "important";
   const WHEN_HINT = "时间可写成 2024、2024.05 或 2024.05.01";
-  // 分隔符不挑：2024.05、2024/5、2024-05、2024年5月、202405 都认；日期要真实存在。
-  function parseWhenInput(text) {
-    const compact = (text || "").trim().replace(/[./．／。、年月\s]+/g, "-").replace(/[日号]/g, "").replace(/^-+|-+$/g, "");
-    const digits = /^(\d{4})(\d{2})(\d{2})?$/.exec(compact);
-    const match = digits || /^(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?$/.exec(compact);
-    if (!match) return null;
-    const year = +match[1], month = match[2] ? +match[2] : null, day = match[3] ? +match[3] : null;
-    if (year < 1970 || year > 2099 || month !== null && (month < 1 || month > 12)) return null;
-    if (day !== null) {
-      const start = new Date(year, month - 1, day);
-      if (start.getMonth() !== month - 1) return null;
-      return { startMs: start.getTime(), endMs: new Date(year, month - 1, day + 1).getTime() - 1, precision: "day" };
-    }
-    if (month !== null) return { startMs: new Date(year, month - 1, 1).getTime(), endMs: new Date(year, month, 1).getTime() - 1, precision: "month" };
-    return { startMs: new Date(year, 0, 1).getTime(), endMs: new Date(year + 1, 0, 1).getTime() - 1, precision: "year" };
-  }
+  const parseWhenInput = Timeline.parseWhenInput, whenInput = Timeline.whenInput;
   // 事件分页返回（单次回复有大小上限）；续读中版本或总数变了就从头再读。
-  async function fullTimeline(value) {
+  // onProgress 收到真实的已读 / 总条数，只在还有后续分页时才报。
+  async function fullTimeline(value, onProgress = null) {
     for (let attempt = 0; ; attempt++) {
       if (!validTimeline(value)) throw new Error("时间线暂时无法读取，请稍后重试。");
       const events = [...value.events];
       let next = value.nextOffset, changed = false;
       while (Number.isInteger(next) && !changed) {
+        if (onProgress && Number.isInteger(value.eventsTotal) && value.eventsTotal > 0) onProgress(events.length, value.eventsTotal);
         const page = await window.kyfHost.rpc("self.timeline", { offset: next }, scope());
         changed = !validTimeline(page) || page.version !== value.version || page.eventsTotal !== value.eventsTotal ||
           !page.events.length;
@@ -862,13 +914,18 @@
   async function loadTimeline() {
     if (!account() || state.disabled || state.timelinePending || state.timelineBusy) return;
     const epoch = state.epoch, original = account(), serial = ++state.timelineSerial;
-    state.timelinePending = true; renderTimeline();
+    state.timelinePending = true; state.timelineProgress = null; renderTimeline();
+    // 已有内容时（切回本页、写入冲突后刷新）静默更新，不再出现加载态；首次读取才报分页进度。
+    const progress = state.timeline ? null : (done, total) => {
+      if (!current(epoch, original) || serial !== state.timelineSerial) return;
+      state.timelineProgress = { done, total }; renderTimeline();
+    };
     try {
-      const value = await fullTimeline(await window.kyfHost.rpc("self.timeline", {}, scope()));
+      const value = await fullTimeline(await window.kyfHost.rpc("self.timeline", {}, scope()), progress);
       if (!current(epoch, original) || serial !== state.timelineSerial) return;
       state.timeline = value; state.timelineError = "";
     } catch (error) { if (current(epoch, original) && serial === state.timelineSerial) state.timelineError = friendly(error); }
-    finally { if (current(epoch, original) && serial === state.timelineSerial) { state.timelinePending = false; renderTimeline(); } }
+    finally { if (current(epoch, original) && serial === state.timelineSerial) { state.timelinePending = false; state.timelineProgress = null; renderTimeline(); } }
   }
   async function timelineWrite(method, params) {
     if (!account() || state.timelineBusy || state.disabled) return null;
@@ -915,15 +972,16 @@
     byId("timelineAdd").disabled = !available || state.timelineBusy;
     byId("timelineImportantOnly").disabled = !available;
     const run = object(value?.run) ? value.run : {};
-    let text = state.timelineError;
-    // 首次读取还没返回时先显示“正在读取”，不显示空状态，避免误以为没有信息。
-    if (!text && !value && state.timelinePending) text = "正在读取…";
+    // 首次读取完成前不显示筛选和添加；读取中或首次失败时在面板中间显示状态，不显示空状态。
+    byId("timelineTop").hidden = !value;
+    renderTimelineState(available && !value && (state.timelinePending || !!state.timelineError));
+    let text = value ? state.timelineError : "";
     if (!text && ["running", "paused", "failed"].includes(run.state)) {
       text = run.state === "running" ? "正在分析时间线…" : run.state === "paused" ? "时间线分析已暂停，进度已保留" : string(run.error, 200) || "时间线分析未完成，请重试";
     }
     message("timelineMessage", text);
     const empty = !value || (!value.events.length && !value.periods.length && ["idle", "done", "complete"].includes(run.state));
-    byId("timelineEmpty").hidden = !empty || !!text;
+    byId("timelineEmpty").hidden = !empty || !!text || !byId("timelineState").hidden;
     byId("timelineAddForm").hidden = state.timelineAddType === null;
     renderTimelineAddForm();
     renderTimelineOverview();
@@ -931,44 +989,23 @@
     renderTimelinePeriodBar();
     renderTimelineList();
   }
+  // 首次读取：分页进度是真实的已读 / 总条数；第一页返回前没有进度信息，用不定进度条，不编造百分比。
+  function renderTimelineState(show) {
+    const box = byId("timelineState"), bar = byId("timelineProgress"), progress = state.timelineProgress;
+    box.hidden = !show;
+    if (!show) return;
+    const failed = !state.timelinePending && !!state.timelineError;
+    box.className = "tl-state " + (failed ? "failed" : "loading");
+    bar.hidden = failed; byId("timelineRetry").hidden = !failed;
+    bar.className = "tl-progress" + (progress ? "" : " indeterminate");
+    byId("timelineProgressBar").style.width = progress ? `${Math.min(100, progress.done / progress.total * 100)}%` : "";
+    byId("timelineStateText").textContent = failed ? state.timelineError : progress ? `正在读取… ${progress.done} / ${progress.total} 条` : "正在读取…";
+  }
   // 时间线按插件设置的时间颗粒度分段，段号是从公元 0 年算起的第几段，相邻两段差 1。
   const grainMonths = () => state.timeline?.months || 12;
-  function timelineBucket(ms) { const day = new Date(ms); return Math.floor((day.getFullYear() * 12 + day.getMonth()) / grainMonths()); }
-  function bucketName(bucket, short = false) {
-    const months = grainMonths(), start = bucket * months, year = Math.floor(start / 12), month = start % 12;
-    if (months === 12) return String(year);
-    if (months > 12) { const last = year + months / 12 - 1; return short ? `${year}–${String(last).slice(2)}` : `${year}–${last}`; }
-    if (months === 6) return short ? `${String(year).slice(2)}${month ? "下" : "上"}` : `${year} ${month ? "下" : "上"}半年`;
-    return short ? `${String(year).slice(2)}Q${month / 3 + 1}` : `${year} 第${"一二三四"[month / 3]}季度`;
-  }
-  // 总览按“主线 × 时间段”画成格子，颜色深浅表示这一段的事件多少；连续三段以上全空的收成一格“…”。
-  function timelineYears(value, counted) {
-    const years = new Set(counted.map(event => timelineBucket(event.startMs)));
-    for (const period of value.periods) if (Number.isFinite(period.startMs)) years.add(timelineBucket(period.startMs));
-    if (Number.isFinite(value.coverage?.earliestMs)) years.add(timelineBucket(value.coverage.earliestMs));
-    years.add(timelineBucket(Date.now()));
-    const first = Math.min(...years), last = Math.max(...years), columns = [];
-    for (let year = first; year <= last; year++) {
-      if (years.has(year)) { columns.push(year); continue; }
-      let next = year; while (!years.has(next)) next++;
-      if (next - year >= 3) { columns.push(null); year = next - 1; } else columns.push(year);
-    }
-    return columns;
-  }
-  function hideTimelineTip() { document.querySelector(".tl-tip")?.remove(); }
-  function showTimelineTip(anchor, events) {
-    hideTimelineTip();
-    const tip = element("div", "popover tl-tip", ""); tip.setAttribute("role", "tooltip");
-    for (const event of events) {
-      const line = element("div", "tl-tip-line", "");
-      line.append(element("span", "tl-tip-when", event.whenText), element("span", "", event.title));
-      tip.appendChild(line);
-    }
-    document.body.appendChild(tip);
-    const box = anchor.getBoundingClientRect(), { width, height } = tip.getBoundingClientRect();
-    tip.style.left = `${Math.max(4, Math.min(box.left + box.width / 2 - width / 2, innerWidth - width - 4))}px`;
-    tip.style.top = `${box.top - height - 6 >= 4 ? box.top - height - 6 : box.bottom + 6}px`;
-  }
+  const timelineBucket = ms => Timeline.bucket(ms, grainMonths());
+  const bucketName = (bucket, short = false) => Timeline.bucketName(bucket, grainMonths(), short);
+  const hideTimelineTip = Timeline.hideTip;
   function revealTimelineEvent(event) {
     if (state.timelineTrack && state.timelineTrack !== event.track) state.timelineTrack = event.track;
     state.timelineFilter = ""; state.timelineEditing = ""; state.timelineOpen = event.id;
@@ -977,75 +1014,12 @@
     renderTimeline();
     byId("timelineList").querySelector(`[data-event="${CSS.escape(event.id)}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
   }
-  // 星标按月落在时间段格子里；日期只到年的放在格子中间。同月的并成一颗，提示里逐件列出。
-  function overviewStars(events) {
-    const slots = new Map(), months = grainMonths();
-    for (const event of events) {
-      const day = new Date(event.startMs), slot = hasMonth(event) ? (day.getFullYear() * 12 + day.getMonth()) % months : (months - 1) / 2;
-      slots.set(slot, [...(slots.get(slot) || []), event]);
-    }
-    return [...slots].map(([slot, items]) => {
-      const star = element("button", "tl-overview-star", items.every(event => event.status === "planned") ? "☆" : "★");
-      star.type = "button"; star.style.left = `${(slot + .5) / months * 100}%`;
-      star.setAttribute("aria-label", items.map(event => event.title).join("、"));
-      star.addEventListener("mouseenter", () => showTimelineTip(star, items));
-      star.addEventListener("focus", () => showTimelineTip(star, items));
-      star.addEventListener("mouseleave", hideTimelineTip);
-      star.addEventListener("blur", hideTimelineTip);
-      star.addEventListener("click", () => { hideTimelineTip(); revealTimelineEvent(items[0]); });
-      return star;
-    });
-  }
+  // 总览按“主线 × 时间段”画成格子（timeline.js 的格子模式），重要事件是叠在格子上的星标，点星标跳到列表里的这件事。
   function renderTimelineOverview() {
-    hideTimelineTip();
-    const value = state.timeline, host = byId("timelineOverview");
-    if (!value || !value.periods.length && !value.events.length) { host.replaceChildren(); host.hidden = true; return; }
-    host.hidden = false;
-    const counted = value.events.filter(event => Number.isFinite(event.startMs) && event.status !== "cancelled" &&
-      (!state.timelineImportantOnly || isImportant(event)));
-    const columns = timelineYears(value, counted);
-    const cells = new Map();
-    for (const event of counted) {
-      const key = `${event.track}|${timelineBucket(event.startMs)}`;
-      const cell = cells.get(key) || { total: 0, important: [] };
-      cell.total++; if (isImportant(event)) cell.important.push(event);
-      cells.set(key, cell);
-    }
-    // 深浅分四档，按全图非空格子的分位切，避免一两个大年份把其他格子都压成最浅。
-    const sorted = [...cells.values()].map(cell => cell.total).sort((a, b) => a - b);
-    const cut = ratio => sorted[Math.floor((sorted.length - 1) * ratio)] || 0;
-    const steps = [cut(.25), cut(.5), cut(.75)];
-    const level = total => total <= 0 ? 0 : 1 + steps.filter(step => total > step).length;
-    const chatYear = Number.isFinite(value.coverage?.earliestMs) ? timelineBucket(value.coverage.earliestMs) : null;
-    const grid = element("div", "tl-grid", ""), width = grainMonths() > 12 ? 52 : grainMonths() < 12 ? 32 : 24;
-    grid.style.gridTemplateColumns = `64px ${columns.map(year => year === null ? "16px" : `minmax(${width}px, 1fr)`).join(" ")}`;
-    grid.appendChild(element("span", "", ""));
-    for (const year of columns) {
-      const label = element("span", "tl-year-label" + (year !== null && year === chatYear ? " chat-start" : ""),
-        year === null ? "…" : bucketName(year, true));
-      if (year !== null && year === chatYear) label.title = `聊天记录从 ${fullDate(value.coverage.earliestMs)} 开始`;
-      grid.appendChild(label);
-    }
-    for (const track of timelineTracks()) {
-      const dim = state.timelineTrack && state.timelineTrack !== track.name ? " dim" : "";
-      const label = element("button", "tl-track-label" + dim, track.name); label.type = "button";
-      label.title = track.description || track.name;
-      label.addEventListener("click", () => selectTimelineTrack(track.name));
-      grid.appendChild(label);
-      for (const year of columns) {
-        if (year === null) { grid.appendChild(element("span", "tl-cell gap" + dim, "")); continue; }
-        const cell = cells.get(`${track.name}|${year}`);
-        const box = element("button", `tl-cell level-${level(cell?.total || 0)}${dim}`, ""); box.type = "button";
-        box.style.setProperty("--track", trackColor(track.name));
-        box.title = cell ? `${track.name} · ${bucketName(year)}：${cell.total} 件${cell.important.length ? `，重要 ${cell.important.length} 件` : ""}` : `${track.name} · ${bucketName(year)}`;
-        box.disabled = !cell;
-        box.addEventListener("click", () => selectTimelineTrack(track.name, year));
-        const slot = element("div", "tl-cell-slot" + dim, "");
-        slot.append(box, ...overviewStars(cell?.important || []));
-        grid.appendChild(slot);
-      }
-    }
-    host.replaceChildren(grid);
+    const value = state.timeline;
+    Timeline.renderOverview(byId("timelineOverview"), { mode: "grid", value, tracks: value ? timelineTracks() : [], months: grainMonths(),
+      importantOnly: state.timelineImportantOnly, selectedTrack: state.timelineTrack, colorOf: trackColor,
+      onTrack: selectTimelineTrack, onEvent: revealTimelineEvent });
   }
   // 用户开启的主线（可见且有内容）各占一个页签，“全部”在最前。
   function timelineTracks() {
@@ -1158,13 +1132,6 @@
     cancel.addEventListener("click", () => { state.timelineEditing = ""; if (period) state.timelineFilter = state.timelineFilter; renderTimeline(); onDone(); });
     form.append(title, track, start, end, element("div", "tl-form-actions", ""), save, cancel);
     return form;
-  }
-  function whenInput(ms, precision) {
-    if (!Number.isFinite(ms)) return "";
-    const day = new Date(ms);
-    if (precision === "day") return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
-    if (["month", "season"].includes(precision)) return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}`;
-    return String(day.getFullYear());
   }
   function renderTimelineList() {
     const host = byId("timelineList"), value = state.timeline;
@@ -1640,11 +1607,12 @@
     return cards;
   }
   function chartCards(chart) {
-    if (chart.id === "attachment") return historyChartCards(chart);
-    const timeline = chart.id === "big5" ? "period" : "worldview";
-    const period = timeline === "period" ? chosenPeriod() : chosenWorldview();
+    const timeline = chart.id === "big5" ? "period" : chart.id === "attachment" ? "attachment" :
+      ["politics", "values", "moral"].includes(chart.id) ? "worldview" : null;
+    if (!timeline) return historyChartCards(chart);
+    const period = timeline === "period" ? chosenPeriod() : timeline === "attachment" ? chosenAttachment() : chosenWorldview();
     if (!period) return historyChartCards(chart);
-    const open = timeline === "period" ? openPeriodDetail : openWorldviewDetail;
+    const open = timeline === "period" ? openPeriodDetail : timeline === "attachment" ? openAttachmentDetail : openWorldviewDetail;
     const cards = chart.dims.filter(key => Object.hasOwn(period.factors || {}, key)).map(key => {
       const card = element("article", "persona-card", ""), factor = period.factors?.[key] || {};
       const score = Number.isFinite(factor.score) ? `${factor.score.toFixed(1)} / 5` : period.status === "pending" ? "本期尚未分析，暂无分数" : period.status === "partial" ? "本期调研未完成，暂无分数" : "本期依据不足，暂无分数";
@@ -1670,14 +1638,16 @@
     const reports = object(value?.selfReports) ? value.selfReports : {};
     const chartDims = Object.fromEntries(Object.entries(dims).map(([key, item]) => [key, object(item.inference) ? item.inference : null]));
     const period = chosenPeriod(); if (period) Object.assign(chartDims, Object.fromEntries(Charts.MBTI.map(scale => [scale.key, null])), periodDims(period));
+    const bond = chosenAttachment(); if (bond) Object.assign(chartDims, Object.fromEntries(["att_anx", "att_avo"].map(key => [key, null])), periodDims(bond));
     const view = chosenWorldview(); if (view) Object.assign(chartDims, Object.fromEntries(WORLDVIEW_SCALES.map(scale => [scale.key, null])), periodDims(view));
     const chartReports = Object.fromEntries(Object.keys(REPORT_TITLES).map(key => [key, object(reports[key]) ? string(reports[key].text, 40) || null : null]));
     if (period) chartReports.mbti = string(period.report?.value, 40) || null;
+    if (bond) chartReports.attachment = null;
     if (view) chartReports.politics = null;
-    message("personaChartContext", period ? `性格时期：${period.label} · 依恋倾向使用全历史资料` : value ? "全历史综合分析" : "");
+    message("personaChartContext", period || bond ? `当前时期：${(period || bond).label} · 点图表查看本期依据` : value ? "全历史综合分析" : "");
     message("valuesChartContext", view ? `当前时期：${view.label} · 点图表查看本期依据` : value ? "全历史综合分析" : "");
     for (const [tab, [chartTab, chartsId, listId]] of Object.entries(CHART_TABS)) {
-      if (!value && !(tab === "persona" ? period : view)) { byId(chartsId).replaceChildren(); byId(listId).replaceChildren(); continue; }
+      if (!value && !(tab === "persona" ? period || bond : view)) { byId(chartsId).replaceChildren(); byId(listId).replaceChildren(); continue; }
       Charts.render(byId(chartsId), { tab: chartTab, dims: chartDims, selfReports: chartReports, selected: state.chartSelected[tab],
         type: period ? { text: (period.letters || []).join("") || "尚无类型", title: period.label + ((period.edited || []).includes("type") ? "，你改过" : "，由性格时间线推算") } : null }, id => {
         state.chartSelected[tab] = state.chartSelected[tab] === id ? null : id; renderOpinion("persona");
@@ -1692,6 +1662,8 @@
     const list = periodList();
     const selected = list.find(period => period.id === state.periods.selected);
     if (selected) return selected;
+    const bond = attachmentList().find(period => period.id === state.periods.selected);
+    if (bond) return { id: bond.id, label: bond.label, factors: {}, letters: [], status: "pending" };
     return list[list.length - 1] || null;
   }
   function periodDims(period) {
@@ -1709,6 +1681,11 @@
     "字母只看分数在中线哪一侧，离中线再近也定下来。阴影跨过中线说明这一项不稳，换一批聊天可能翻到另一边。",
     "被事情推着做的行为不算性格，比如为了找对象多社交。发起次数、活跃度不参与计算。",
     "聊天看得到外在表现，看不到内心，也更容易留下热情和抱怨，所以绝对分可能偏外向、偏宜人、偏不尽责。看时期之间的变化比看绝对分可靠。"];
+  const ATTACHMENT_HELP = ["点一列看那一期，点左边的名字看每道题。下面两行颜色相同，就是类型或对象相同。点右边的分数、下面的色条或题目的“修正”可以改，AI 的判断会留着，带小圆点的是你改过的。",
+    "依恋问的是一段具体关系，所以每一期先定一个对象，再按 ECR-RS 的 9 道题调研你和 TA 的聊天，以及你对别人讲这段关系的话。",
+    "没有亲密关系的时期不打分。换了对象之后的差异是另一段关系，不等于你变了。",
+    "调研完成表示这一期的问题已处理，不保证两轴都有依据。只有一轴可计分时保留该分数，不画二维点，也不推算类型。",
+    "类型按中线 3 分成四类，只是方便阅读；两个分数本身比类型更可靠。这不是诊断。"];
   const WORLDVIEW_HELP = ["点一列看那一期，下面的两张图和五项文字会跟着切换。点左边的名字看每道题。点右边的分数、下面的色条或题目的“修正”可以改，AI 的判断会留着，带小圆点的是你改过的。",
     "政治题目来自 8values 的经济与公民自由两轴，保留原题权重；价值观仍是 12 道自拟题。8values 是开源政治问卷，不是经过验证的心理量表。这里是依据聊天推测的答案，不是你实际填写的测试结果。",
     "政治题按 1 强烈反对、2 反对、3 中立、4 同意、5 强烈同意回答，再按权重汇总为 1 到 5 的坐标。缺少依据的题留空，不算中立；已答题数和权重都至少覆盖该轴一半才显示分数，缺题时只对已答权重归一化。",
@@ -1732,7 +1709,7 @@
     }
     if (pageable) evidenceMore(details, panel, id, page, `self.${timeline === "period" ? "period" : timeline}Evidence`,
       { period, item: item.item }, renderTimelines, item.evidenceVersion,
-      target?.reload || (() => (timeline === "period" ? openPeriodDetail : openWorldviewDetail)(detailKey, true)));
+      target?.reload || (() => (timeline === "period" ? openPeriodDetail : timeline === "attachment" ? openAttachmentDetail : openWorldviewDetail)(detailKey, true)));
     return details;
   }
   // Every value the model produced can be changed (2026-11-01): the user's shows, the model's stays on record.
@@ -1741,13 +1718,14 @@
   const POLITICAL_SCALE = [[1, "强烈反对"], [2, "反对"], [3, "中立"], [4, "同意"], [5, "强烈同意"]];
   const TIMELINES = {
     period: { panel: () => state.periods, rpc: "self.periodEdit", detail: "self.periodDetail", names: { type: "读聊天", report: "你说过" }, types: { type: MBTI_TYPES, report: MBTI_TYPES } },
+    attachment: { panel: () => state.attachment, rpc: "self.attachmentEdit", detail: "self.attachmentDetail", names: { type: "类型" }, types: { type: ["安全", "焦虑", "回避", "恐惧"] } },
     worldview: { panel: () => state.worldview, rpc: "self.worldviewEdit", detail: "self.worldviewDetail", names: { type: "政治", style: "价值观" },
       types: { type: ["社会主义", "保守主义", "社会民主主义", "保守自由主义"], style: ["理想派", "守护派", "进取派", "务实派"] } },
   };
   const renderTimelines = () => {
     const active = document.activeElement;
     const focus = active?.id?.startsWith("period-draft-") ? { id: active.id, start: active.selectionStart, end: active.selectionEnd, scroll: active.scrollTop } : null;
-    renderPeriods(); renderWorldview();
+    renderPeriods(); renderAttachment(); renderWorldview();
     const control = focus && byId(focus.id);
     if (control && !control.disabled) {
       control.focus({ preventScroll: true });
@@ -1776,7 +1754,7 @@
   }
   // name: what is being changed; ai: the model's value as text; shown: the value the control starts on.
   function periodEditor(timeline, id, label, field, name, ai, shown, edited) {
-    const panel = TIMELINES[timeline].panel(), box = element("div", "period-picker", ""), draftKey = `${id}:${field}`;
+    const panel = TIMELINES[timeline].panel(), box = element("div", "attachment-picker", ""), draftKey = `${id}:${field}`;
     const control = editControl(timeline, field, Object.hasOwn(panel.drafts, draftKey) ? panel.drafts[draftKey] : shown);
     control.id = `period-draft-${timeline}-${id}-${field}`;
     control.disabled = panel.saving;
@@ -1809,6 +1787,7 @@
   }
   function openEdit(timeline, field, id) {
     if (timeline === "worldview") chooseWorldview(id); else choosePeriod(id);
+    if (field === "target") { void openAttachmentPicker(); return; }
     TIMELINES[timeline].panel().edit = { field, period: id };
     renderTimelines();
   }
@@ -1857,17 +1836,17 @@
   function clearPeriodDetail(panel) {
     panel.detailSerial++; panel.detail = null; panel.detailKey = ""; panel.edit = null; panel.evidencePages = {};
   }
-  // Personality and worldview keep their own selections across tabs.
+  // Personality and attachment share an axis. Worldview keeps its own selection across tabs.
   function choosePeriod(id) {
-    clearPeriodDetail(state.periods);
-    state.periods.selected = id;
+    for (const panel of [state.periods, state.attachment]) clearPeriodDetail(panel);
+    state.periods.selected = id; state.attachment.picker = null;
     renderTimelines(); renderOpinion("persona");
   }
   function chooseWorldview(id) {
     clearPeriodDetail(state.worldview); state.worldview.selected = id;
     renderWorldview(); renderOpinion("persona");
   }
-  const PERIOD_STATUS = { pending: "尚未分析", partial: "调研未完成", complete: "调研完成", insufficient: "证据不足", error: "分析失败，待重试" };
+  const PERIOD_STATUS = { pending: "尚未分析", partial: "调研未完成", complete: "调研完成", insufficient: "证据不足", "no-target": "未选定亲密关系", error: "分析失败，待重试" };
   function periodContext(panel, period) {
     const parts = [], months = count(panel.value?.months);
     if (months) parts.push(`时间尺度：每 ${months} 个月`);
@@ -1877,6 +1856,7 @@
       parts.push(`已完成 ${count(coverage.completed) ?? 0} / ${coverage.total} 期`);
       if (coverage.pending) parts.push(`${coverage.pending} 期待完成`);
       if (coverage.insufficient) parts.push(`${coverage.insufficient} 期证据不足`);
+      if (coverage.noTarget) parts.push(`${coverage.noTarget} 期未选定亲密关系`);
       if (coverage.failed) parts.push(`${coverage.failed} 期需重试`);
     }
     return parts.filter(Boolean).join(" · ");
@@ -1896,6 +1876,7 @@
     detail.replaceChildren(...items.map(item => periodItem(item, panel.detailKey, panel)));
   }
   async function loadPeriods() {
+    void loadAttachment();
     const panel = state.periods;
     if (!account() || state.disabled || panel.pending || state.tab !== "persona") return;
     const epoch = state.epoch, original = account(), serial = ++panel.serial;
@@ -1918,6 +1899,105 @@
       if (current(epoch, original) && serial === panel.detailSerial && object(result)) { panel.detail = result; panel.error = ""; }
     } catch (error) { if (current(epoch, original) && serial === panel.detailSerial) panel.error = friendly(error); }
     if (current(epoch, original) && serial === panel.detailSerial) renderPeriods();
+  }
+  // 依恋时间线 (2026-11-01): one relationship per period on the same axis as 性格时间线, and the same selection.
+  const attachmentList = () => Array.isArray(state.attachment.value?.periods) ? state.attachment.value.periods.filter(object) : [];
+  function attachmentAxis() {
+    const axis = new Map(attachmentList().map(period => [period.id, period]));
+    for (const period of periodList()) if (!axis.has(period.id)) axis.set(period.id, { id: period.id, label: period.label, factors: {}, letters: [] });
+    return [...axis.values()].sort((left, right) => left.id.localeCompare(right.id));
+  }
+  function chosenAttachment() {
+    const axis = attachmentAxis();
+    return axis.find(period => period.id === state.periods.selected) || axis.find(period => period.id === chosenPeriod()?.id) || axis[axis.length - 1] || null;
+  }
+  function attachmentNote(period) {
+    if (!period) return "";
+    const names = Array.isArray(period.target?.names) ? period.target.names : [];
+    if (!names.length && ["pending", "partial"].includes(period.status)) return `${period.label}的亲密关系识别尚未完成。`;
+    if (!names.length) return `${period.label}没有认出亲密关系的聊天。`;
+    return `${period.label}的对象：${names.join("、")}${period.target.confirmed ? "" : "（自动认出，待你确认）"}`;
+  }
+  function attachmentPicker(panel, period) {
+    const box = element("div", "attachment-picker", ""), boxes = [];
+    const proposed = (panel.picker.proposed || []).map(entry => string(entry.name, 60)).join("、") || "没认出";
+    box.appendChild(element("p", "help", `选出${period.label}的亲密关系，保存后下次分析重新调研这一期。都不选表示这一期没有。AI 判断：${proposed}`));
+    const chosen = new Set(Array.isArray(period.target?.users) ? period.target.users : []);
+    for (const chat of panel.picker.chats) {
+      const row = element("label", "attachment-chat", ""), input = element("input", "", "");
+      input.type = "checkbox"; input.checked = chosen.has(chat.user); input.disabled = panel.saving; boxes.push([chat.user, input]);
+      row.appendChild(input); row.appendChild(element("span", "", `${string(chat.name, 60) || "聊天"} · ${chat.lines} 条 · 亲密称呼 ${chat.hits} 条`));
+      box.appendChild(row);
+    }
+    const actions = element("div", "actions", ""), save = element("button", "primary", "保存"), cancel = element("button", "", "取消");
+    save.type = "button"; cancel.type = "button"; save.disabled = panel.saving;
+    save.addEventListener("click", () => { void saveAttachmentTarget(period.id, boxes.filter(([, input]) => input.checked).map(([user]) => user)); });
+    cancel.addEventListener("click", () => { panel.picker = null; renderAttachment(); });
+    actions.appendChild(save); actions.appendChild(cancel); box.appendChild(actions);
+    return box;
+  }
+  function renderAttachment() {
+    const panel = state.attachment, list = attachmentAxis(), host = byId("attachmentPeriods"), period = chosenAttachment(), picker = byId("attachmentPicker");
+    const axes = ["att_anx", "att_avo"], available = axes.filter(key => Number.isFinite(period?.factors?.[key]?.score));
+    const axisNote = available.length === 1 ? `仅${Charts.label(available[0])}轴有依据；${Charts.label(axes.find(key => key !== available[0]))}轴证据不足` : "";
+    message("attachmentPeriodContext", [periodContext(panel, period), axisNote].filter(Boolean).join(" · "));
+    message("attachmentTarget", attachmentList().length ? attachmentNote(period) : "");
+    message("attachmentLine", panel.error || otherGrain(panel, attachmentList(), "依恋时间线"));
+    byId("attachmentEdit").replaceChildren(...stripEditor("attachment", list));
+    if (!attachmentList().length) { host.replaceChildren(); picker.replaceChildren(); byId("attachmentDetail").replaceChildren(); return; }
+    Charts.periods(host, { title: "依恋时间线", instrument: "ECR-RS", scales: [{ key: "att_anx", tone: 5 }, { key: "att_avo", tone: 6 }], periods: list, selected: period?.id || "", detail: panel.detailKey, help: ATTACHMENT_HELP,
+      strips: [["类型", item => (item.letters || []).join(""), "type"], ["对象", item => (Array.isArray(item.target?.names) ? item.target.names : []), "target", item => item.target?.confirmed === true]] }, {
+      onSelect: choosePeriod, onEdit: (field, id) => openEdit("attachment", field, id),
+      onDetail: key => { void openAttachmentDetail(key); } });
+    picker.replaceChildren(...(panel.picker?.period === period?.id ? [attachmentPicker(panel, period)] : []));
+    const items = Array.isArray(panel.detail?.items) ? panel.detail.items.filter(object) : [];
+    byId("attachmentDetail").replaceChildren(...items.map(item => periodItem(item, panel.detailKey, panel, "attachment")));
+  }
+  async function loadAttachment() {
+    const panel = state.attachment;
+    if (!account() || state.disabled || panel.pending || state.tab !== "persona") return;
+    const epoch = state.epoch, original = account(), serial = ++panel.serial;
+    panel.pending = true;
+    try {
+      const result = await window.kyfHost.rpc("self.attachment", {}, scope());
+      if (!current(epoch, original) || serial !== panel.serial) return;
+      if (object(result) && Array.isArray(result.periods)) { panel.value = result; panel.error = ""; }
+    } catch (error) { if (current(epoch, original) && serial === panel.serial) panel.error = friendly(error); }
+    finally { if (current(epoch, original) && serial === panel.serial) { panel.pending = false; renderAttachment(); renderOpinion("persona"); } }
+  }
+  async function openAttachmentDetail(key, reload = false) {
+    const panel = state.attachment, period = chosenAttachment();
+    if (!period || !account()) return;
+    if (!reload && panel.detailKey === key) { clearPeriodDetail(panel); renderAttachment(); return; }
+    const epoch = state.epoch, original = account(), serial = ++panel.detailSerial;
+    panel.detailKey = key; panel.detail = null; panel.evidencePages = {}; renderAttachment();
+    try {
+      const result = await window.kyfHost.rpc("self.attachmentDetail", { period: period.id, key }, scope());
+      if (current(epoch, original) && serial === panel.detailSerial && object(result)) { panel.detail = result; panel.error = ""; }
+    } catch (error) { if (current(epoch, original) && serial === panel.detailSerial) panel.error = friendly(error); }
+    if (current(epoch, original) && serial === panel.detailSerial) renderAttachment();
+  }
+  async function openAttachmentPicker() {
+    const panel = state.attachment, period = chosenAttachment();
+    if (!period || !account()) return;
+    const epoch = state.epoch, original = account(), serial = ++panel.detailSerial;
+    try {
+      const result = await window.kyfHost.rpc("self.attachmentCandidates", { period: period.id }, scope());
+      if (current(epoch, original) && serial === panel.detailSerial && Array.isArray(result?.chats)) { panel.picker = { period: period.id, chats: result.chats.filter(object), proposed: Array.isArray(result.proposed) ? result.proposed.filter(object) : [] }; panel.error = ""; }
+    } catch (error) { if (current(epoch, original) && serial === panel.detailSerial) panel.error = friendly(error); }
+    if (current(epoch, original) && serial === panel.detailSerial) renderAttachment();
+  }
+  async function saveAttachmentTarget(period, users) {
+    const panel = state.attachment;
+    if (!account() || panel.saving) return;
+    const epoch = state.epoch, original = account(), serial = ++panel.serial;
+    panel.saving = true; renderAttachment();
+    try {
+      const result = await window.kyfHost.rpc("self.attachmentTarget", { period, users }, scope());
+      if (!current(epoch, original) || serial !== panel.serial) return;
+      if (object(result) && Array.isArray(result.periods)) { panel.value = result; panel.picker = null; panel.detail = null; panel.detailKey = ""; panel.error = ""; }
+    } catch (error) { if (current(epoch, original) && serial === panel.serial) panel.error = friendly(error); }
+    finally { if (current(epoch, original) && serial === panel.serial) { panel.saving = false; renderAttachment(); renderOpinion("persona"); } }
   }
   // 三观时间线: the selected period also drives the two charts below it.
   const WORLDVIEW_SCALES = [{ key: "pol_econ", tone: 0 }, { key: "pol_lib", tone: 1 }, { key: "val_change", tone: 2 }, { key: "val_self", tone: 3 }];
@@ -2071,14 +2151,15 @@
     state.context = next;
     if (!changed) return;
     const discarded = state.dirty;
-    state.epoch++; state.statusSerial++; state.profileSerial++; state.searchSerial++; state.exclusionSerial++; state.analysisSerial++; cancelTimer(); cancelAnalysisTimer();
-    judgeShadowSerial++; byId("judgeShadowRefresh").disabled = false; message("judgeShadowSummary", ""); byId("judgeShadowPanel").open = false;
+    state.epoch++; state.statusSerial++; state.profileSerial++; state.searchSerial++; state.exclusionSerial++; state.analysisSerial++; state.statusDirty = state.analysisDirty = false;
+    clearTimeout(restartTimer); restartTimer = null; restartDelay = 0;
     Object.assign(state, { status: null, statusPending: false, busy: false, profileReady: false, profileVersion: null, profileBusy: false, profileStale: false, dirty: false, searching: false, exclusionsBusy: false, disabled: false });
-    clearDraft(); Object.assign(state, { analysis: null, analysisPending: false, analysisBusy: false, analysisAction: "", analysisError: "", deliveredDraft: "", analysisOutputs: [...DEFAULT_OUTPUTS], outputsReady: false, outputsVersion: 0, outputsSettingsBusy: false, outputsSettingsLoaded: false, menuOpen: false, panelOpen: false, wasRunning: false });
+    clearDraft(); Object.assign(state, { analysis: null, analysisPending: false, analysisBusy: false, analysisAction: "", analysisError: "", deliveredDraft: "", resultsSignature: "", analysisOutputs: [...DEFAULT_OUTPUTS], outputsReady: false, outputsVersion: 0, outputsSettingsBusy: false, outputsSettingsLoaded: false, menuOpen: false, panelOpen: false, wasRunning: false });
     for (const kind of Object.keys(OPINIONS)) state.opinions[kind] = freshOpinion(state.opinions[kind].serial + 1);
-    state.chartSelected = { persona: null, values: null }; state.periods = freshPeriods(state.periods.serial + 1); state.worldview = freshPeriods(state.worldview.serial + 1); state.outputsSettingsSerial++;
+    state.chartSelected = { persona: null, values: null }; state.periods = freshPeriods(state.periods.serial + 1); state.attachment = freshAttachment(state.attachment.serial + 1); state.worldview = freshPeriods(state.worldview.serial + 1); state.outputsSettingsSerial++;
     byId("valuesHistory").open = false;
-    state.analysisDepth = ""; byId("background").value = ""; byId("style").value = ""; byId("query").value = ""; byId("trialInput").value = "";
+    state.analysisDepth = ""; byId("background").value = ""; byId("style").value = ""; byId("query").value = ""; byId("trialInput").value = ""; byId("trialFriend").value = "";
+    state.trialFriends = null; state.trialFriendsSerial++; byId("trialFriendList").replaceChildren();
     byId("samples").replaceChildren(); byId("excludedSamples").replaceChildren(); byId("exclusionsPanel").hidden = true; byId("latestProfile").hidden = true; byId("resetConfirm").hidden = true; selectTab("profile");
     for (const id of ["error", "profileError", "profileMessage", "searchMessage"]) message(id, "");
     message("notice", discarded ? "已切换账号，上一账号未保存的输入已清除。" : "");
@@ -2087,7 +2168,7 @@
     Object.assign(state, { timeline: null, timelinePending: false, timelineBusy: false, timelineError: "",
       timelineOpen: "", timelineEvidence: {}, timelineFilter: "", timelineEditing: "", timelineWhen: null,
       timelineNotice: "", timelineUndoQueued: 0, timelineAddType: null, timelineManage: false, timelineTrack: "",
-      timelineUnknownOpen: false });
+      timelineUnknownOpen: false, timelineProgress: null });
     state.timelineCollapsed = new Set(); state.timelineExpanded = new Set();
     renderTimeline();
     for (const kind of Object.keys(OPINIONS)) renderOpinion(kind);
@@ -2100,7 +2181,7 @@
       if (next) { event.preventDefault(); selectTab(next, true); }
     });
   }
-  for (const id of ["analysisRun", "draftProfile", "tagsRun", "tagsStart"]) byId(id).addEventListener("click", () => { void analysisCall(); });
+  byId("analysisRun").addEventListener("click", () => { void analysisCall(); });
   for (const id of ["analysisPause", "pauseDraft"]) byId(id).addEventListener("click", () => { void analysisCall(true); });
   byId("reset").addEventListener("click", () => { byId("resetConfirm").hidden = false; });
   byId("cancelReset").addEventListener("click", () => { byId("resetConfirm").hidden = true; });
@@ -2121,6 +2202,39 @@
   // Enter submits as in WeChat; Shift + Enter keeps a line break, and IME composition is never cut short.
   const onEnter = action => event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); void action(); } };
   byId("query").addEventListener("keydown", onEnter(search));
+  byId("trialStickerFiles").addEventListener("change", async event => {
+    const serial = ++stickerLoad;
+    const files = Array.from(event.target.files || []);
+    const choices = byId("trialStickerChoices"), status = byId("trialStickerStatus");
+    choices.replaceChildren(); trialStickers = []; status.textContent = "";
+    if (files.length > 6 || files.some(f => !["image/png", "image/jpeg", "image/gif", "image/webp"].includes(f.type)
+        || f.size > 2 * 1024 * 1024)) {
+      status.textContent = "请选择最多 6 张 PNG、JPEG、GIF 或 WebP 图片，每张不超过 2 MB。"; return;
+    }
+    for (const file of files) {
+      const url = await new Promise(resolve => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result); reader.onerror = () => resolve(null); reader.readAsDataURL(file);
+      });
+      if (serial !== stickerLoad) return;
+      if (!url) { status.textContent = "部分表情读取失败，请重新选择。"; continue; }
+      const item = { key: crypto.randomUUID().replaceAll("-", ""), url, caption: "" };
+      const label = document.createElement("label"), thumb = document.createElement("img");
+      const caption = document.createElement("input");
+      thumb.src = url; thumb.alt = "候选表情";
+      caption.placeholder = "什么时候用这张图？"; caption.maxLength = 80;
+      caption.setAttribute("aria-label", "表情用途 " + (trialStickers.length + 1));
+      caption.addEventListener("input", () => { item.caption = caption.value.trim(); });
+      label.append(thumb, caption); choices.appendChild(label); trialStickers.push(item);
+    }
+    renderStickerToggle();
+  });
+  function renderStickerToggle() {
+    const open = !byId("trialStickerPanel").hidden;
+    byId("trialStickerToggle").textContent = trialStickers.length ? `表情（${trialStickers.length}）` : "表情";
+    byId("trialStickerToggle").setAttribute("aria-expanded", String(open));
+  }
+  byId("trialStickerToggle").addEventListener("click", () => { byId("trialStickerPanel").hidden = !byId("trialStickerPanel").hidden; renderStickerToggle(); });
   byId("trialInput").addEventListener("keydown", onEnter(sendTrial));
   byId("trialSend").addEventListener("click", () => { void sendTrial(); });
   byId("clearTrial").addEventListener("click", clearTrial);
@@ -2138,6 +2252,7 @@
     if (name && await tagCall("self.tagEdit", { action: "reset", name })) { state.tagUndo = ""; selectTagNamed(name); }
   });
   byId("tagModelSettings").addEventListener("click", () => { void openSettings("model"); });
+  byId("timelineRetry").addEventListener("click", () => { state.timelineError = ""; void loadTimeline(); });
   byId("timelineAdd").addEventListener("click", () => { state.timelineAddType = state.timelineAddType === null ? "event" : null; renderTimeline(); });
   byId("timelineImportantOnly").addEventListener("change", () => { state.timelineImportantOnly = byId("timelineImportantOnly").checked; renderTimeline(); });
   byId("analysisModelSettings").addEventListener("click", () => { void openSettings("model"); });
@@ -2167,10 +2282,25 @@
   window.addEventListener("pointerdown", event => { if ((state.menuOpen || state.panelOpen) && !event.target?.closest?.(".run-control")) closePopovers(); });
   window.kyfHost.on(event => {
     if (event.type === "context") changeContext(event.context);
-    else if (event.type === "event" && event.event?.type === "shown") { void loadStatus(); void loadModelStatus(); void loadAnalysis(); void loadDraftState(); if (state.tab === "tags") void loadTags(); if (state.tab === "timeline") void loadTimeline(); if (state.tab === "persona") void loadPeriods(); if (state.tab === "values") void loadWorldview(); if (Object.hasOwn(OPINIONS, state.tab)) { void loadOpinion(state.tab); if (state.tab === "values") void loadOpinion("persona"); } }
+    else if (event.type === "event" && event.event?.type === "state-changed" && account()) {
+      state.disabled = false; restarted();
+      state.statusDirty = state.analysisDirty = true;
+      flushStatus(); flushAnalysis(); wakeTrial();
+    }
+    else if (event.type === "event" && event.event?.type === "shown") { state.disabled = false; void loadStatus(); void loadModelStatus(); void loadAnalysis(); void loadDraftState(); if (state.tab === "tags") void loadTags(); if (state.tab === "timeline") void loadTimeline(); if (state.tab === "persona") void loadPeriods(); if (state.tab === "values") void loadWorldview(); if (Object.hasOwn(OPINIONS, state.tab)) { void loadOpinion(state.tab); if (state.tab === "values") void loadOpinion("persona"); } }
     else if (event.type === "event" && event.event?.type === "account-cleared" && event.event.account === account()) changeContext({ ...state.context, account: "", user: "" });
   });
-  window.addEventListener("pagehide", () => { cancelTimer(); cancelTrialTimer(); cancelAnalysisTimer(); });
+  // The community host polls for revisions while this page is visible.
+  let idleChecks = 0;
+  const updates = setInterval(() => {
+    if (!account() || document.hidden) return;
+    wakeTrial();
+    if (state.analysis?.state === "running" || state.status?.build?.state === "running" || state.draft?.state === "running" || ++idleChecks % 15 === 0) {
+      state.statusDirty = state.analysisDirty = true;
+      flushStatus(); flushAnalysis();
+    }
+  }, 1200);
+  window.addEventListener("pagehide", () => { clearInterval(updates); state.trialSerial++; wakeTrial(); });
   void window.kyfHost.ready().then(() => { changeContext(window.kyfHost.context()); void loadModelStatus(); });
   selectTab("profile"); render(); renderTags(); renderTimeline();
 })();

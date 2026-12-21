@@ -1,7 +1,6 @@
 """Synthetic structured-output compatibility without inventing reply content or evidence.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import sys
 import unittest
@@ -9,7 +8,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
-from prompts import SYSTEM, InsightError, correction_instruction, material, parse_reply_candidates, parse_result
+from prompts import SUGGESTIONS_SYSTEM, SYSTEM, InsightError, correction_instruction, material, parse_reply_candidates, \
+    parse_result, target_source_ids
+from kyf_plugin.reply_rules import POINT_ACTION_ONLY, POINT_ACTION_TEXT, ROUND_RULES
 
 
 TARGET = "synthetic-target"
@@ -133,12 +134,37 @@ class StructuredOutputTests(unittest.TestCase):
         result = parse_reply_candidates(json.dumps(plans, ensure_ascii=False))
         self.assertEqual(result[0], {"label": "干脆答应", "text": "可以啊\n周六下午？", "messages": ["可以啊", "周六下午？"]})
         self.assertEqual(result[2]["messages"], ["哪家店呀", "远不远", "几点"])
-        # A saved plan (text and messages) reads back unchanged.
         self.assertEqual(parse_reply_candidates(json.dumps({"replies": result}, ensure_ascii=False)), result)
         for broken in ([], ["一"] * 6, [""], [1], "一句"):
             plans["replies"][1]["messages"] = broken
             with self.subTest(broken=broken), self.assertRaises(InsightError):
                 parse_reply_candidates(json.dumps(plans, ensure_ascii=False))
+
+    def test_reply_points_never_reject_the_plans_and_are_left_out_of_them(self):
+        self.assertIn(ROUND_RULES, SUGGESTIONS_SYSTEM)
+        self.assertIn('"points":[{"sourceId"', SUGGESTIONS_SYSTEM)
+        self.assertIn(POINT_ACTION_TEXT, SUGGESTIONS_SYSTEM)
+        self.assertIn(POINT_ACTION_ONLY, SUGGESTIONS_SYSTEM)
+        rows = [self.row("synthetic-previous", 1), self.row("round-first", 2), self.row(TARGET, 3)]
+        prompt, sources = material(rows, ["round-first", TARGET], [], {}, 10000)
+        targets = target_source_ids(["round-first", TARGET], sources)
+        self.assertEqual(targets, list(json.loads(prompt)["targetSourceIds"].values()))
+        old = parse_reply_candidates(json.dumps(self.replies, ensure_ascii=False), targets)
+        points = [{"sourceId": targets[0], "action": "skip"}, {"sourceId": targets[1], "action": "reply"}]
+        text = json.dumps({"points": points, **self.replies}, ensure_ascii=False)
+        self.assertEqual(parse_reply_candidates(text, targets), old)
+        self.assertEqual(parse_reply_candidates(text), old)
+        broken = [[], points[:1], [points[0], points[0]], [{**points[0], "action": "later"}, points[1]],
+                  [{**points[0], "note": "多余"}, points[1]], [{"sourceId": 1, "action": "reply"}, points[1]],
+                  [points[0], {"sourceId": "s99", "action": "reply"}], "s1"]
+        for value in broken:
+            with self.subTest(points=value):
+                self.assertEqual(parse_reply_candidates(
+                    json.dumps({"points": value, **self.replies}, ensure_ascii=False), targets), old)
+        instruction = correction_instruction("suggestions", ["round-first", TARGET], sources)
+        self.assertIn("先写 points", instruction)
+        self.assertIn(POINT_ACTION_ONLY, instruction)
+        self.assertIn("sourceId 只能用：" + "、".join(targets), instruction)
 
     def test_incomplete_duplicate_or_ambiguous_replies_are_never_repaired_locally(self):
         cases = [json.dumps({"replies": self.replies["replies"][:2]}),
@@ -158,6 +184,24 @@ class StructuredOutputTests(unittest.TestCase):
         for text in (None, " " * 16001, '{"replies":[NaN,Infinity,-Infinity]}'):
             with self.subTest(text_type=type(text).__name__), self.assertRaises(InsightError):
                 parse_reply_candidates(text)
+
+
+class AiSentLineTests(unittest.TestCase):
+
+    def test_ai_sent_lines_are_labelled_not_attributed_to_me(self):
+        from prompts import format_line, message_hash, row_from_view
+        from worker import research_turns
+        view = {"id": "m1", "seq": 1, "sortKey": "k", "side": "self", "kind": "text", "text": "代发的话",
+                "time": 1000, "raw": "{}", "autoReply": True}
+        ai, mine = row_from_view(view), row_from_view({**view, "id": "m2", "seq": 2, "text": "我写的"})
+        mine.pop("autoReply")
+        self.assertIn("AI代发（不是我本人的话）: 代发的话", format_line(ai))
+        self.assertIn("我: 我写的", format_line(mine))
+        self.assertEqual(message_hash(ai), message_hash({**ai, "autoReply": False}), "the hash is unchanged")
+        friend = {**row_from_view({**view, "id": "m3", "seq": 3, "side": "other", "text": "好"}), "kind": "text"}
+        self.assertEqual(research_turns([ai, mine, friend]),
+                         [{"from": "me", "text": "代发的话", "autoReply": True}, {"from": "me", "text": "我写的"},
+                          {"from": "friend", "text": "好"}])
 
 
 if __name__ == "__main__":

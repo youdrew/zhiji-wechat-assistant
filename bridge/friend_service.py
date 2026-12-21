@@ -160,7 +160,7 @@ class FriendService:
 
     def memories(self, account, user, status="active", offset=0, limit=PAGE_SIZE):
         account, user, _fingerprint, _database, store = self._scope(account, user)
-        if status not in ("active", "pending", "confirmed", "rejected"):
+        if status not in ("active", "pending", "confirmed", "rejected", "superseded"):
             raise AdvisorError("invalid-request", "列表参数不正确")
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 200:
             raise AdvisorError("invalid-request", "分页参数不正确")
@@ -201,6 +201,8 @@ class FriendService:
         elif action == "edit":
             result = store.edit(user, request.get("id"), request.get("text"), request.get("tags"),
                                 request.get("eventTime"), expected)
+        elif action == "supersede":
+            result = store.supersede(user, request.get("id"), expected)
         elif action == "delete":
             result = store.delete(user, request.get("id"), expected)
         elif action in ("confirm", "ignore"):

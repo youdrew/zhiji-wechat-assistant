@@ -400,6 +400,20 @@ class FriendStore:
         self.write(action)
         return self.memory(user, memory_id)
 
+    def supersede(self, user, memory_id, expected_version):
+        def action(connection):
+            row = self._locked(connection, user, memory_id)
+            if row["status"] != "confirmed":
+                raise AdvisorError("request-conflict", "只有已确认的记忆可以作废")
+            self._check_version(row, expected_version)
+            self._snapshot(connection, row, "superseded")
+            self._exclude(connection, row, "superseded")
+            connection.execute("UPDATE memories SET status='superseded',relation=NULL,related_id=NULL,"
+                               "version=version+1,updated_at_ms=? WHERE id=?", (now_ms(), memory_id))
+            self.bump(connection, user, profile=True)
+        self.write(action)
+        return {"superseded": memory_id}
+
     def delete(self, user, memory_id, expected_version):
         def action(connection):
             row = self._locked(connection, user, memory_id)

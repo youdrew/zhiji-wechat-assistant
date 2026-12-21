@@ -1,16 +1,6 @@
 """自我剖析·时间线: an independent event extraction over the shared chat snapshot.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-
-方案 B（已定）：时间线与资料/标签/性格/三观的共同提取分开，复用同一份已读
-语料、窗口打包、断点、缓存与重试机制，但用一套只提取事件的提示词和独立的
-缓存表，绝不改动 ``self_evidence`` 的规则与缓存。相对时间（“去年”“上个月”）
-以消息日期为基准由程序计算，覆盖模型给出的值。
-
-Modified 2026-11-07: the pure functions (time, parsers, merging, periods, edit overlay and
-validation) moved to ``kyf_plugin.timeline`` so 知己分析 shares them; the names below stay
-importable from here, with errors raised as ``SelfError`` as before.
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import math
 import time
@@ -32,15 +22,13 @@ from self_model import Job, format_amend, json_object, retry_unavailable
 from self_profile_analysis import message_base
 from self_timeline_store import (BUILTIN_TRACKS, IMPORTANCE, KINDS, PRECISIONS, STATUSES, TimelineStore)  # noqa: F401
 from self_evidence import (EXTRACTION_WORKERS, STALLED_CALL_SECONDS, WINDOW_CHARS, WINDOW_ITEMS, WINDOW_OUTPUT,
-                           _row_chars, digest, encoded, low_info, pack_window)
+                           _row_chars, digest, encoded, low_info, pack_window, restage_changed, rules_of)
 
 TIMELINE_VERSION = 1
-# 一次 self.timeline 回复里事件的字节预算；Core 丢弃超过 4 MiB 的插件输出行，
-# 时期、主线和其余字段要留在余量里。
+BUDGET_KEYS = ("id", "model", "modelId", "providerId", "version", "revision",
+               "actualModel", "backendId", "contextTokens", "outputTokens", "room")
 EVENT_PAGE_BYTES = shared.EVENT_PAGE_BYTES
-# 聊天试用路由目录的事件上限：目录进的是一次小调用的 prompt，宁缺毋滥。
 CATALOG_EVENTS = 120
-# 早于 2000 年的消息时间是坏数据（时间戳缺失时记成 0），不能当作聊天记录的起点。
 VALID_MESSAGE_MS = 946_684_800_000
 _self_errors = shared.reraise_as(SelfError)
 
@@ -103,6 +91,8 @@ class TimelineExtract(Job):
         super().__init__(plugin, store, account, phase="preparing", done=0, total=0, unit="条")
         self.corpus, self.depth, self.timeline = corpus, depth(selected_depth), TimelineStore(store)
         self.profile = profile or {}
+        self.wide_output = False
+        self.wide_tokens = WINDOW_OUTPUT
 
     def _check(self, context):
         context.check()
@@ -120,8 +110,6 @@ class TimelineExtract(Job):
     def _settings(self, service):
         tokens = service.get("contextTokens", 32768)
         tokens = tokens if type(tokens) is int and 4096 <= tokens <= 1000000 else 32768
-        # 路由细节（service.fingerprint/routeRevision）不进缓存指纹：上游网关换路或
-        # 重启会顶高 route_revision，而 actualModel 不变时不该作废已提取的窗口。
         model = {key: service.get(key) for key in ("id", "model", "modelId", "providerId", "version",
                                                    "revision", "actualModel", "backendId")}
         output_tokens = min(4096, max(768, tokens // 8))
@@ -135,8 +123,6 @@ class TimelineExtract(Job):
                 **model, "contextTokens": tokens, "outputTokens": output_tokens, "room": room}
 
     def _parts(self, row, incomplete):
-        # Same bounded window as the shared extraction: keep the corpus's entire
-        # context, never silently drop distant lines to make a batch fit.
         context_size = len(encoded([row.get("context_before", []), row.get("context_after", []), row["id"], row["user"]]))
         base = {**message_base(row, max(self.room, (context_size + 1024) * 3)), "user": row["user"]}
         base.pop("messageFrame", None)
@@ -163,11 +149,22 @@ class TimelineExtract(Job):
         incomplete = bool(counts.get("gaps") or counts.get("failedConversations") or counts.get("unreadMessages") or
                           counts.get("directoryPartial") or not counts.get("catalogComplete", True))
         self._check(context)
-        if self.timeline.meta("prepared", False) and self.timeline.meta("settings") == settings and \
+        previous = self.timeline.meta("settings")
+        if self.timeline.meta("prepared", False) and isinstance(previous, dict) and \
+                self.timeline.meta("source") == self.source and self.timeline.meta("corpusRevision") != self.revision and \
+                self.timeline.meta("sourceIncomplete") == incomplete and \
+                not self.timeline.rows("SELECT 1 FROM timeline_staging LIMIT 1") and \
+                rules_of(previous, BUDGET_KEYS) == rules_of(settings, BUDGET_KEYS):
+            self._restage_changed(context, previous, incomplete)
+        if self.timeline.meta("prepared", False) and isinstance(previous, dict) and \
                 self.timeline.meta("source") == self.source and self.timeline.meta("corpusRevision") == self.revision and \
                 self.timeline.meta("sourceIncomplete") == incomplete and \
-                not self.timeline.rows("SELECT 1 FROM timeline_staging LIMIT 1"):
-            self.timeline.recover_failed()
+                not self.timeline.rows("SELECT 1 FROM timeline_staging LIMIT 1") and \
+                rules_of(previous, BUDGET_KEYS) == rules_of(settings, BUDGET_KEYS):
+            if previous == settings:
+                self.timeline.recover_failed()
+                return
+            self._retune(context, settings, previous, incomplete)
             return
         self.timeline.reset_active()
         with self.store.lock, self.store.db:
@@ -176,20 +173,58 @@ class TimelineExtract(Job):
             self.timeline._meta("corpusRevision", self.revision)
             self.timeline._meta("sourceIncomplete", incomplete)
             self.timeline._meta("prepared", False)
-        after, position, staged = 0, 0, []
+        self._stage(context, settings, incomplete, set(), 0)
+        self.timeline.activate()
+
+    def _restage_changed(self, context, previous, incomplete):
+        """Bring the snapshot to the current corpus by re-cutting only the chats changed since."""
+        dirty, room = self.corpus.changed_since(self.timeline.meta("corpusRevision")), self.timeline.meta("stagedRoom")
+        if dirty is None or not isinstance(room, int):
+            return
+        current, self.room = self.room, room
+        try:
+            hydrated = restage_changed(self.corpus, self.store, "timeline_active", dirty,
+                                       lambda row: self._parts(row, incomplete),
+                                       lambda item: digest([previous, self.source, item]), self.timeline.stage,
+                                       lambda: self._check(context),
+                                       lambda: self._progress(context, "preparing", "匹配时间线缓存"))
+            self._check(context)
+            self.timeline.activate(self.revision)
+            self._set(restagedChats=len(dirty), restagedMessages=hydrated)
+        except BaseException:
+            self.timeline.clear_staging()
+            raise
+        finally:
+            self.room = current
+
+    def _retune(self, context, settings, previous, incomplete):
+        """The rules and the corpus are unchanged: only the model or its budget moved."""
+        staged = self.timeline.meta("stagedRoom")
+        if not isinstance(staged, int):
+            staged = previous.get("room")
+        if isinstance(staged, int) and settings["room"] >= staged:
+            self.timeline.retune(settings)
+            return
+        position = self.timeline.drop_unfinished(settings)
+        kept = {row["message_id"] for row in self.timeline.rows("SELECT DISTINCT message_id FROM timeline_active")}
+        self._stage(context, settings, incomplete, kept, position)
+        self.timeline.activate()
+
+    def _stage(self, context, settings, incomplete, kept, position):
+        after = 0
         while rows := self.corpus.iter_messages(after_id=after, limit=100):
+            staged = []
             for row in rows:
                 self._check(context)
+                if row["id"] in kept:
+                    continue
                 for item in self._parts(row, incomplete):
-                    fingerprint = digest([settings, self.source, item])
-                    staged.append((position, fingerprint, item))
+                    staged.append((position, digest([settings, self.source, item]), item))
                     position += 1
             self._check(context)
             self.timeline.stage(staged)
-            staged = []
             after = rows[-1]["rowid"]
             self._progress(context, "preparing", "匹配时间线缓存")
-        self.timeline.activate()
 
     def _batch(self, pending, limit):
         result, labeled, size = [], 0, 0
@@ -217,12 +252,22 @@ class TimelineExtract(Job):
                                                 "importance": event["importance"],
                                                 "phrase": event["phrase"], "place": event["place"]}
                                                for index, event in enumerate(proposed)]}}
-            parser = parse_review(items, proposed)  # rebuild from the full candidates, not the compact prompt
+            parser = parse_review(items, proposed)
         request = {"system": system, "prompt": encoded(payload), "jsonMode": True, "thinking": False,
-                   "maxOutputTokens": min(self.output_tokens, WINDOW_OUTPUT)}
+                   "maxOutputTokens": self.wide_tokens if self.wide_output
+                   else min(self.wide_tokens, WINDOW_OUTPUT)}
         amend = "只输出events一个数组，i逐字复制对象行的i。" if proposed is None else \
             "只输出events:[{n}]或events:[{n,importance:'general'}]，n逐字复制候选的n；没有问题的候选不要列出。"
-        result = self.generate(context, request, "self-timeline-extract", parser, amend=format_amend(request, amend))
+
+        def retry(exc):
+            if getattr(exc, "code", None) == "output-truncated" and not (getattr(exc, "partial", None) or "").strip():
+                self.wide_output = True
+                if request["maxOutputTokens"] < self.wide_tokens:
+                    return {**request, "maxOutputTokens": self.wide_tokens}
+            return format_amend(request, amend)(exc)
+
+        result = self.generate(context, request, "self-timeline-extract", parser, amend=retry,
+                               refocus=("invalid-output", "empty-response", "output-truncated"))
         self._check(context)
         return result
 
@@ -240,7 +285,7 @@ class TimelineExtract(Job):
             if not isinstance(settings, dict) or "room" not in settings:
                 raise
         self.room, self.output_tokens = settings["room"], settings["outputTokens"]
-        # 复核范围（doc 3.4）：基础档不复核，标准档复核重要节点，深度档复核全部；只针对未被截断的候选。
+        self.wide_tokens = min(32768, max(self.output_tokens, settings.get("contextTokens", 32768) // 8))
         self.review_scope = None if self.depth == "basic" else ("important" if self.depth == "standard" else "all")
         self._prepare(context, settings)
         self._progress(context, "extracting", "提取时间线")
@@ -263,11 +308,8 @@ class TimelineExtract(Job):
                     reviewed = self._call(stage, rows, labels, proposed, proposed=proposed)
                     dropped = {row["n"] for row in reviewed["events"] if "importance" not in row}
                     demoted = {row["n"] for row in reviewed["events"] if row.get("importance") == "general"}
-                    # 未列出的候选默认保留；只应用删除与降级，时间与主线不可动（doc 3.3）。
                     events = [({**event, "importance": "general"} if index in demoted else event)
                               for index, event in enumerate(events) if index not in dropped]
-            # 一个批次覆盖多个窗口行：按（消息 id, 原文）把事件分回各自的行，
-            # 否则 save 只 zip 到第一行，其余行永远 pending 且事件重复缓存。
             by_row = []
             for row in rows:
                 item = row["item"]
@@ -306,7 +348,7 @@ class TimelineExtract(Job):
                         if code in ("invalid-output", "empty-response", "output-truncated", "context-too-long"):
                             cited = sum(not low_info(row["item"]) for row in rows)
                             if cited < 2:
-                                self.timeline.skip(rows)  # one uncitable part cannot stall the stage
+                                self.timeline.skip(rows)
                             else:
                                 limit = max(1, cited // 2)
                                 successful_batches = 0
@@ -423,13 +465,11 @@ class TimelineOrganize(Job):
             self.timeline.replace_periods([])
             return {"events": 0, "periods": 0}
         self._progress("merging", "合并同一事件", 0, 1)
-        # 用户确认或编辑过的事件不参与归并（doc 4.2）：其依据先摘出候选池，单独成事件。
         protected = set()
         for edit in self.timeline.edits("event"):
             if edit["state"] in ("confirmed", "edited"):
                 protected.update(edit["anchors"])
         singles, tracks = [], {}
-        # track 用排序遍历：集合迭代顺序随 PYTHONHASHSEED 变化，会让折叠幸存者摇摆。
         for track in sorted({event["track"] for event in candidates}):
             own = [event for event in candidates if event["track"] == track]
             singles.extend(event for event in own if event["messageId"] in protected)
@@ -437,7 +477,6 @@ class TimelineOrganize(Job):
         old_cache, merge_cache = self.timeline.meta("mergeCache", {}), {}
         pool = ThreadPoolExecutor(EXTRACTION_WORKERS)
         try:
-            # 两轮小批归并：第二轮错开半批，只在第一轮不止一批的主线上跑。
             for round_index, offset in enumerate((0, MERGE_CHUNK // 2)):
                 chunks = [(track, chunk) for track, units in tracks.items()
                           if round_index == 0 or len(units) > MERGE_CHUNK
@@ -469,7 +508,6 @@ class TimelineOrganize(Job):
             if edit["state"] == "edited" and "track" in edit["fields"]:
                 touched.update(edit["anchors"])
         if custom:
-            # n 是 assignable 的稠密下标；回写时再映射回 merged，避免编号空间错位覆盖用户修改。
             assignable = [(index, event) for index, event in enumerate(merged)
                           if not (set(row["messageId"] for row in event["evidence"]) & touched)]
             payload = {"events": [{"n": dense, "title": event["title"], "track": event["track"],
@@ -493,7 +531,6 @@ class TimelineOrganize(Job):
         return {"events": len(merged), "periods": len(periods)}
 
 
-# 人工修改叠加（doc 4.2）：身份由依据消息集合决定，用户字段优先。 ----------------------------------------------------
 _winning_edit = shared._winning_edit
 
 
@@ -508,11 +545,7 @@ def _apply_period_edits(store, periods):
 
 
 def timeline_view(store, corpus=None, offset=0, page_bytes=None):
-    """The public ``self.timeline`` payload: version, events, periods, coverage and run state.
-
-    Events come in pages from ``offset`` within ``EVENT_PAGE_BYTES`` (or the caller's tighter
-    ``page_bytes``); ``nextOffset`` is where the next page starts, or None after the last one.
-    """
+    """The public ``self.timeline`` payload: version, events, periods, coverage and run state."""
     timeline = TimelineStore(store)
     events = [shared.event_row(event, edit) for event, edit in _apply_edits(timeline, timeline.events())]
     periods = [shared.period_row(period, edit) for period, edit in _apply_period_edits(timeline, timeline.periods())]
@@ -528,13 +561,7 @@ def timeline_view(store, corpus=None, offset=0, page_bytes=None):
 
 
 def timeline_catalog(store, before_ms=None, with_start=False):
-    """聊天试用路由用的精简目录：可见轨道的事件与阶段。
-
-    只带 id/kind/when/title 这类短字段，事件按开始时间倒序且最多 ``CATALOG_EVENTS``
-    条。``before_ms``（评测防泄漏）丢弃在该时刻之后才开始的时间条目；时间线还没
-    建时目录为空，路由自然选不出任何调研。``with_start`` 另带 ``startMs``（本人画像判断近况用，
-    2026-11-09），路由提示词里不带。
-    """
+    """聊天试用路由用的精简目录：可见轨道的事件与阶段。"""
     timeline = TimelineStore(store)
     visible = {row["name"] for row in timeline.tracks() if row["visible"]}
     events, periods = [], []
@@ -562,11 +589,7 @@ def timeline_catalog(store, before_ms=None, with_start=False):
 
 
 def timeline_evidence(store, identifier, corpus=None):
-    """Last 50 evidence rows of one event, plus phrase and resolved time (doc §7).
-
-    With ``corpus`` each row also carries ``before``/``after``: a few neighboring chat lines,
-    so the page can show the evidence as a short conversation.
-    """
+    """Last 50 evidence rows of one event, plus phrase and resolved time (doc §7)."""
     timeline = TimelineStore(store)
     rows = timeline.rows("SELECT evidence,phrase,start_ms,end_ms,precision FROM timeline_events WHERE id=?", (identifier,))
     if not rows:

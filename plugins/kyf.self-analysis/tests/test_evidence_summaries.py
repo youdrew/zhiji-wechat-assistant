@@ -1,7 +1,6 @@
 """Synthetic shared evidence; summaries never reopen history or extract text.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import copy
 import json
 import sys
@@ -114,7 +113,6 @@ class Models:
             if self.mode == "verbose-truncated" and nth % 3 == 0:
                 raise ModelError("output-truncated", "模型输出被截断")
             if self.mode == "truncated-first" and nth % 2 == 1:
-                # The provider stopped at its output cap; the cut text is delivered.
                 raise ModelError("output-truncated", "模型输出被截断",
                                  partial=json.dumps(value, ensure_ascii=False)[:40])
             if self.mode == "truncated-notes" and "notes" in payload:
@@ -151,9 +149,6 @@ class Models:
             if self.mode == "garbage-audit":
                 return {"text": "抱歉，我无法按JSON输出复核结论"}
             if self.mode == "long-reason-audit":
-                # A 177-character acceptance was once parsed as invalid and silently
-                # counted as a rejection (live 2026-10-29 core). A thorough reason
-                # inside the cap must stay a valid acceptance.
                 value = {"accepted": True, "reason": ("核对本人原话、反证和范围；" * 14)[:-1] + "。"}
                 return {"text": json.dumps(value, ensure_ascii=False)}
             if self.mode in ("runaway-reason-audit", "runaway-reject-audit"):
@@ -215,7 +210,7 @@ class SummaryTests(unittest.TestCase):
     def test_an_over_long_merge_note_is_accepted_once_retries_are_exhausted(self):
         evidence = Evidence([record(index, profile=[profile_proof(f"第{index}条：我喜欢先独处整理思路")])
                              for index in range(1, 40)])
-        self.models.mode = "verbose"  # every merge answers over note_chars and never compresses
+        self.models.mode = "verbose"
         result = self.profile(evidence).work(self.context)
         self.assertEqual(result["background"], "我喜欢独处阅读。")
         merges = [call for call in self.models.calls if call["step"] == "profile-draft-merge"]
@@ -227,7 +222,7 @@ class SummaryTests(unittest.TestCase):
     def test_salvage_falls_back_to_earlier_replies_when_the_last_one_is_a_cut(self):
         evidence = Evidence([record(index, profile=[profile_proof(f"第{index}条：我喜欢先独处整理思路")])
                              for index in range(1, 40)])
-        self.models.mode = "verbose-cut"  # every node's third try arrives as a mid-stream cut
+        self.models.mode = "verbose-cut"
         result = self.profile(evidence).work(self.context)
         self.assertEqual(result["background"], "我喜欢独处阅读。")
         merges = [call for call in self.models.calls if call["step"] == "profile-draft-merge"]
@@ -237,14 +232,14 @@ class SummaryTests(unittest.TestCase):
     def test_salvage_covers_a_final_try_that_never_delivered_text(self):
         evidence = Evidence([record(index, profile=[profile_proof(f"第{index}条：我喜欢先独处整理思路")])
                              for index in range(1, 40)])
-        self.models.mode = "verbose-truncated"  # every node's third try raises output-truncated
+        self.models.mode = "verbose-truncated"
         result = self.profile(evidence).work(self.context)
         self.assertEqual(result["background"], "我喜欢独处阅读。")
 
     def test_a_cut_reply_is_amended_and_told_to_be_shorter(self):
         evidence = Evidence([record(index, profile=[profile_proof(f"第{index}条：我喜欢先独处整理思路")])
                              for index in range(1, 40)])
-        self.models.mode = "truncated-first"  # every node's first try stops at the provider's cap
+        self.models.mode = "truncated-first"
         result = self.profile(evidence).work(self.context)
         self.assertEqual(result["background"], "我喜欢独处阅读。")
         merges = [call for call in self.models.calls if call["step"] == "profile-draft-merge"]
@@ -258,7 +253,7 @@ class SummaryTests(unittest.TestCase):
     def test_the_cut_text_reaches_the_salvage_and_the_note_keeps_the_tree_limit(self):
         evidence = Evidence([record(index, profile=[profile_proof(f"第{index}条：我喜欢先独处整理思路")])
                              for index in range(1, 40)])
-        self.models.mode = "truncated-notes"  # every merge of notes is cut at the cap
+        self.models.mode = "truncated-notes"
         job = self.profile(evidence)
         result = job.work(self.context)
         self.assertEqual(result["background"], "我喜欢独处阅读。")
@@ -297,7 +292,7 @@ class SummaryTests(unittest.TestCase):
     def test_a_lazy_final_pass_is_retried_with_the_rejection_detail(self):
         evidence = Evidence([record(1, profile=[profile_proof()]), record(2, profile=[profile_proof()]),
                              record(3, profile=[profile_proof()]), record(4, profile=[profile_proof("明确偏好：安静的工作环境")])])
-        self.models.mode = "lazy-final"  # the first final pass echoes the empty existing profile
+        self.models.mode = "lazy-final"
         result = self.profile(evidence).work(self.context)
         self.assertEqual(result["background"], "我喜欢独处阅读。")
         finals = [call for call in self.models.calls if call["step"] == "profile-draft-final"]
@@ -308,8 +303,6 @@ class SummaryTests(unittest.TestCase):
         evidence = Evidence([record(1, profile=[profile_proof()]), record(2, profile=[profile_proof()]),
                              record(3, profile=[profile_proof()]), record(4, profile=[profile_proof("明确偏好：安静的工作环境")])])
         self.models.mode = "always-lazy-final"
-        # A note may be a salvage that joined several summaries side by side; it is
-        # never published as the user's own profile.
         with self.assertRaises(SelfError) as error:
             self.profile(evidence).work(self.context)
         self.assertEqual(error.exception.code, "invalid-output")
@@ -317,7 +310,7 @@ class SummaryTests(unittest.TestCase):
     def test_a_one_character_final_fails_the_stage_instead_of_publishing_the_note(self):
         evidence = Evidence([record(1, profile=[profile_proof()]), record(2, profile=[profile_proof()]),
                              record(3, profile=[profile_proof()]), record(4, profile=[profile_proof("明确偏好：安静的工作环境")])])
-        self.models.mode = "tiny-final"  # the final answers with one character per field
+        self.models.mode = "tiny-final"
         with self.assertRaises(SelfError) as error:
             self.profile(evidence).work(self.context)
         self.assertEqual(error.exception.code, "invalid-output")
@@ -325,7 +318,7 @@ class SummaryTests(unittest.TestCase):
     def test_a_deflecting_merge_falls_back_to_its_children(self):
         evidence = Evidence([record(index, profile=[profile_proof(f"第{index}条：我喜欢先独处整理思路")])
                              for index in range(1, 40)])
-        self.models.mode = "deflect"  # every merge puts the same disclaimer in both fields
+        self.models.mode = "deflect"
         result = self.profile(evidence).work(self.context)
         self.assertEqual(result["background"], "我喜欢独处阅读。")
         final_call = next(call for call in self.models.calls if call["step"] == "profile-draft-final")
@@ -353,10 +346,6 @@ class SummaryTests(unittest.TestCase):
         job.work(self.context)
         merges = [call for call in self.models.calls if call["step"] == "profile-draft-merge"]
         first = merges[0]
-        # The live run stored 36 of 67 merge notes over note_chars (901-4000字)
-        # before the limit was enforced. An entry like that must not be fed back:
-        # two such children made a 9401-byte parent payload that no output cap
-        # could answer. It is regenerated and the stored note obeys the limit.
         poison = {"background": "合并超限：" + "叙述" * 500, "style": "表达简短。"}
         key = _hash([job.signature, first["system"], first["payload"]])
         evidence.summary_put(key, poison)
@@ -468,7 +457,6 @@ class SummaryTests(unittest.TestCase):
             def streamed():
                 for index, row in enumerate(evidence.rows):
                     if index == 70:
-                        # At least one bounded staging batch is already saved.
                         self.assertEqual({row["name"] for row in tags.tags()} - {"中途人工补充"}, {"旧自动兴趣"})
                         tags.edit("add", "中途人工补充", "其他")
                         if mode == "cancel":
@@ -633,6 +621,46 @@ class SummaryTests(unittest.TestCase):
         self.assertTrue(inference["limitedContext"])
         self.assertEqual(inference["confidence"], "把握较低")
 
+    def test_type_dimension_synthesis_publishes_distribution_not_a_polar_position(self):
+        rows = []
+        for index, value in enumerate(("合作", "合作", "合作", "回避"), 1):
+            item = record(index, persona=[persona_proof(key="conflict", value=value)])
+            item["item"]["time"] += index * 86400000
+            rows.append(item)
+        result = self.persona(Evidence(rows)).work(self.context)
+        inference = next(row["inference"] for row in result["dimensions"] if row["key"] == "conflict")
+        self.assertIsNone(inference["position"])
+        self.assertEqual(inference["types"], {"竞争": 0, "合作": 3, "妥协": 0, "回避": 1, "迁就": 0})
+        self.assertEqual(inference["dominant"], {"type": "合作", "count": 3})
+        self.assertEqual((inference["evidenceTotal"], inference["counterTotal"]), (3, 1))
+        self.assertCountEqual([row["id"] for row in inference["evidence"]], ["message-1", "message-2", "message-3"])
+        self.assertEqual([row["id"] for row in inference["counter"]], ["message-4"])
+        store = PersonaStore(self.store)
+        evidence = store.evidence_page("conflict", expected_version=result["version"])
+        counter = store.evidence_page("conflict", side="counter", expected_version=result["version"])
+        self.assertEqual(evidence["total"], 3)
+        self.assertCountEqual([row["id"] for row in evidence["items"]], ["message-1", "message-2", "message-3"])
+        self.assertEqual((counter["total"], [row["id"] for row in counter["items"]]), (1, ["message-4"]))
+
+    def test_type_dimension_without_dominant_keeps_all_support_out_of_counter(self):
+        rows = []
+        for index, value in enumerate(("合作", "回避"), 1):
+            item = record(index, persona=[persona_proof(key="conflict", value=value)])
+            item["item"]["time"] += index * 86400000
+            rows.append(item)
+        result = self.persona(Evidence(rows)).work(self.context)
+        inference = next(row["inference"] for row in result["dimensions"] if row["key"] == "conflict")
+        self.assertIsNone(inference["dominant"])
+        self.assertEqual((inference["evidenceTotal"], inference["counterTotal"]), (2, 0))
+        self.assertCountEqual([row["id"] for row in inference["evidence"]], ["message-1", "message-2"])
+        self.assertEqual(inference["counter"], [])
+        store = PersonaStore(self.store)
+        evidence = store.evidence_page("conflict", expected_version=result["version"])
+        counter = store.evidence_page("conflict", side="counter", expected_version=result["version"])
+        self.assertEqual(evidence["total"], 2)
+        self.assertCountEqual([row["id"] for row in evidence["items"]], ["message-1", "message-2"])
+        self.assertEqual((counter["total"], counter["items"]), (0, []))
+
     def test_values_audit_keeps_legacy_full_counter_pack(self):
         evidence = Evidence([record(index, values=[values_proof("support" if index < 3 else "counter")])
                              for index in range(1, 9)])
@@ -699,7 +727,7 @@ class SummaryTests(unittest.TestCase):
 
     def test_persona_invalid_references_rejection_and_single_original_message_stay_conservative(self):
         evidence = Evidence([record(1, persona=[persona_proof()]), record(2, persona=[persona_proof()])])
-        self.models.mode = "forge"  # invented citations are dropped, leaving nothing provable
+        self.models.mode = "forge"
         result = self.persona(evidence).work(self.context)
         self.assertIsNone(result["dimensions"][2]["inference"])
         self.models.mode = "reject"
@@ -713,7 +741,7 @@ class SummaryTests(unittest.TestCase):
 
     def test_an_over_long_persona_note_is_accepted_once_retries_are_exhausted(self):
         evidence = Evidence([record(index, persona=[persona_proof()]) for index in range(1, 40)])
-        self.models.mode = "verbose"  # every synthesis answers over persona_chars and never compresses
+        self.models.mode = "verbose"
         result = self.persona(evidence).work(self.context)
         inference = result["dimensions"][2]["inference"]
         self.assertGreater(len(inference["text"]), 600, "the salvaged note is kept as written")
@@ -726,8 +754,6 @@ class SummaryTests(unittest.TestCase):
         job.work(self.context)
         calls = [call for call in self.models.calls if call["step"] == "self-persona-synthesis"]
         first = calls[0]
-        # A synthesis note stored over persona_chars (a salvage that once bypassed
-        # the length check) is regenerated by the same parser gate, not fed back.
         poison = {"text": "合并超限：" + "叙述" * 400, "scope": "仅所见关系与时期，属于推测",
                   "confidence": "有一定依据",
                   "support": [row["eid"] for row in first["payload"].get("evidence", [])][:2], "counter": []}
@@ -847,8 +873,6 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result["dimensions"][2]["manual"]["text"], "生成时补充")
 
     def test_values_counter_citations_without_counter_rows_are_dropped_not_fatal(self):
-        # Extraction never emits values counter rows; a model that fills counter with
-        # support ids must not fail the whole synthesis (GLM live run 2026-10-28).
         evidence = Evidence([record(1, values=[values_proof()]), record(2, values=[values_proof()])])
         self.models.mode = "counter-forge"
         result = ValuesSummary(self.plugin, self.store, "synthetic-account", self.corpus, evidence, "deep").work(self.context)
@@ -857,7 +881,6 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(love["inference"]["evidenceTotal"], 2)
 
     def test_values_audit_accepts_a_thorough_reason_and_carries_the_contract(self):
-        # The live core acceptance lost to the old reason cap was a values dimension.
         evidence = Evidence([record(1, values=[values_proof()]), record(2, values=[values_proof()])])
         self.models.mode = "long-reason-audit"
         result = ValuesSummary(self.plugin, self.store, "synthetic-account", self.corpus, evidence, "deep").work(self.context)
@@ -891,9 +914,6 @@ class SummaryTests(unittest.TestCase):
         first = ValuesSummary(self.plugin, self.store, "synthetic-account", self.corpus, evidence, "deep").work(self.context)
         published = first["dimensions"][0]["inference"]
         self.assertIsNotNone(published)
-        # One synced message already changes the identity, and the next run's audit
-        # rejects the redone draft (live 2026-10-29: this nullified three published
-        # dimensions). A dimension without a fresh conclusion keeps the stored one.
         grown = Evidence([*evidence.rows, record(9, values=[values_proof(key="money")])])
         self.models.mode = "reject"
         second = ValuesSummary(self.plugin, self.store, "synthetic-account", self.corpus, grown, "deep").work(self.context)
@@ -902,14 +922,10 @@ class SummaryTests(unittest.TestCase):
         self.assertIsNotNone(ValuesStore(self.store).meta("published")[0]["inference"])
 
     def test_a_profile_stage_without_any_proof_fails_instead_of_publishing_blank(self):
-        # No reviewed profile proof and no saved text: the stage may not end done
-        # with empty fields — it reports honestly instead (the final pass and its
-        # salvage refuse blanks the same way).
         evidence = Evidence([record(1)])
         with self.assertRaises(SelfError) as error:
             self.profile(evidence).work(self.context)
         self.assertEqual(error.exception.code, "no-profile-evidence")
-        # The user's own saved text is still kept without any model call.
         kept = self.profile(evidence, {"background": "人工资料", "style": ""}).work(self.context)
         self.assertEqual(kept["background"], "人工资料")
         self.assertEqual(self.models.calls, [])

@@ -175,6 +175,19 @@ class EvidenceAndContextTests(FriendServiceCase):
         texts = [item["text"] for item in self.service.thread(ACCOUNT, USER, AGENT)["thread"]["messages"]]
         self.assertTrue(any("知己分析资料已更新" in text for text in texts))
 
+    def test_supersede_is_versioned_and_readable_without_leaving_active_memories(self):
+        self.build()
+        memory_id = self.pending()["对方不吃香菜"]["id"]
+        self.friends.memory_action(ACCOUNT, USER, {"action": "confirm", "id": memory_id})
+        current = self.friends.memories(ACCOUNT, USER, status="confirmed")["items"][0]
+        result = self.friends.memory_action(ACCOUNT, USER, {"action": "supersede", "id": memory_id,
+                                                             "expectedVersion": current["version"]})
+        self.assertEqual(result["result"], {"superseded": memory_id})
+        self.assertEqual(self.friends.memories(ACCOUNT, USER, status="confirmed")["items"], [])
+        archived = self.friends.memories(ACCOUNT, USER, status="superseded")["items"]
+        self.assertEqual([item["status"] for item in archived], ["superseded"])
+        self.assertEqual(self.friends.memory_detail(ACCOUNT, USER, memory_id)["evidence"][0]["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

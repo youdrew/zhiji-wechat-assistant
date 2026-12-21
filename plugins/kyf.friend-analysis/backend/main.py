@@ -1,11 +1,6 @@
 """kyf.friend-analysis plugin entry: the default 知己分析 scheme.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-
-Host calls: ``scheme.status`` / ``scheme.estimate`` for the window's run controls; the scheme
-page calls ``page.*`` through the host bridge. Runs are Core scheme tasks; an analysed friend
-is updated automatically when its window opens (``friend.opened``) if the update is small.
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import threading
 import time
 
@@ -44,7 +39,6 @@ class PageService:
 
 
 pages = PageService(analysis)
-# 模拟对话 sessions: plugin-process memory only, keyed by (account, user); see friend_sim.
 simulations = friend_sim.Simulations(plugin, pages._scope)
 
 
@@ -82,7 +76,6 @@ def _status(account, user):
             estimate = cached[1]
         else:
             estimate = analysis.estimate(account, user, store, "update")
-            # An unreachable model is often temporary; ask again on the next status rather than keep the error.
             if estimate.get("configured"):
                 estimates[(account, user)] = (key, estimate)
     return {"account": account, "user": user, **status_view.view(status, estimate, history), "run": run}
@@ -267,8 +260,11 @@ def page_simulation_reset(params, context):
 
 @plugin.task("scheme")
 def run_scheme(task):
-    scheme.run_scheme(analysis, accounts, task)
-    estimates.pop((task.account, task.user), None)
+    try:
+        scheme.run_scheme(analysis, accounts, task)
+        estimates.pop((task.account, task.user), None)
+    finally:
+        auto_events.finished(task.account, task.user)
 
 
 def start_auto(task, execution):
@@ -276,9 +272,18 @@ def start_auto(task, execution):
                      name="friend-analysis-auto").start()
 
 
+auto_events = scheme.AutoUpdateEvents(plugin, analysis, accounts, start_auto)
+
+
 @plugin.event("friend.opened")
 def friend_opened(event):
+    auto_events.ensure_subscription(event.get("account"), event.get("user"))
     scheme.auto_update(plugin, analysis, accounts, event.get("account"), event.get("user"), start_auto)
+
+
+@plugin.event("message.new")
+def message_new(event):
+    auto_events.message(event)
 
 
 @plugin.event("human.changed")
@@ -286,14 +291,13 @@ def human_changed(event):
     """A changed goal or memory makes dependent results stale; the same small-update rule applies."""
     account, user = event.get("account"), event.get("user")
     estimates.pop((account, user), None)
-    # Invalidating read caches is independent of whether automatic inference is
-    # enabled: pages and an immediate manual analysis must see the edited data.
     if account and user:
         accounts.account(account).forget_human(user)
     scheme.auto_update(plugin, analysis, accounts, account, user, start_auto)
 
 
 plugin.on_shutdown.append(simulations.close)
+plugin.on_shutdown.append(auto_events.close)
 plugin.on_shutdown.append(analysis.close)
 plugin.on_shutdown.append(accounts.close)
 plugin.run()

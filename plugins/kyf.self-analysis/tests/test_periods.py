@@ -1,8 +1,6 @@
 """性格时间线: scoring, the code's overrides of model answers and level reuse, on synthetic data only.
 
-Fake responses test validation and caching, not the model's semantic accuracy.
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import collections
 import datetime
 import json
@@ -375,7 +373,7 @@ class Answering(unittest.TestCase):
             requests.append(dict(request))
             if len(requests) < 3:
                 error = SelfError('output-truncated', '合成截断')
-                error.partial = self.models.reply  # Even parseable partial text is not a complete answer.
+                error.partial = self.models.reply
                 raise error
             return {"text": self.models.reply}
 
@@ -418,6 +416,27 @@ class Answering(unittest.TestCase):
         self.corpus.counts = lambda: complete
         self.assertEqual(sum(len(pending) for _, pending in job._plan()), 20)
         self.assertFalse(periods.done("2025H1"))
+
+    def test_an_external_chat_the_sync_never_reads_does_not_block_a_verified_corpus(self):
+        from self_profile_corpus import ProfileCorpus
+        corpus = ProfileCorpus(self.store)
+        with self.store.lock, self.store.db:
+            corpus._meta("source", "synthetic-source")
+            corpus._meta("catalogComplete", True)
+            for user, external, refresh in (("friend-a", 0, 0), ("external:source-1", 1, 1)):
+                self.store.db.execute("INSERT INTO profile_corpus_conversations(user,name,is_group,external,refresh_required,state) "
+                                      "VALUES(?,?,0,?,?,'done')", (user, user, external, refresh))
+        periods = PeriodStore(self.store)
+        periods.prepare("2025H1", 100, "synthetic-rules")
+        periods.save("2025H1", 1, 0, {"answer": 4, "proposed": 4, "confidence": "中", "why": "合成"}, [])
+        job = PeriodAnswers(SimpleNamespace(models=self.models), self.store, "synthetic", corpus, "basic")
+        job._prepare("2025H1", 80, "synthetic-rules")
+        self.assertFalse(periods.done("2025H1"))
+        with self.store.lock, self.store.db:
+            self.store.db.execute("UPDATE profile_corpus_conversations SET refresh_required=1 WHERE user='friend-a'")
+        with self.assertRaises(SelfError) as failure:
+            job._prepare("2025H1", 70, "synthetic-rules")
+        self.assertEqual(failure.exception.code, "corpus-incomplete")
 
     def test_a_verified_period_removed_entirely_does_not_keep_stale_answers(self):
         self.run_level("basic")
@@ -468,7 +487,7 @@ class Answering(unittest.TestCase):
         view = periods_view(self.store)
         period = view["periods"][0]
         self.assertEqual((period["id"], period["passes"], period["items"], period["lines"]), ("2025H1", 3, 50, 60))
-        self.assertEqual(period["factors"]["big5_e"]["score"], 3)  # 4 on every item, half of them reverse keyed
+        self.assertEqual(period["factors"]["big5_e"]["score"], 3)
         self.assertEqual(view["answers"], 150)
         detail = period_detail(self.store, "2025H1", "big5_e")
         self.assertEqual(len(detail["items"]), 10)

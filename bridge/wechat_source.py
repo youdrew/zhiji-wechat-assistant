@@ -28,7 +28,7 @@ from history_browser import encode_cursor
 from media_assets import (
     LocalMedia, MediaUnavailable, clear_owned_media, media_kind, media_metadata, sticker_identity,
 )
-from message_links import link_metadata
+from message_links import link_metadata, appmsg_notice, transfer_metadata, red_packet_metadata, record_metadata
 
 # Official accounts, service notifications and fold placeholders carry no conversation
 # worth analysing or listing, so a whole-account sidebar leaves them out. Real contacts,
@@ -817,6 +817,21 @@ class WeChatSource:
                 message["link"] = link
                 message["kind"] = "other"
                 message["text"] = link["title"] or text
+            elif (notice := appmsg_notice(local_type, decoded)) is not None:
+                # Modified 2026-12-02: a pat is a centred grey tip in WeChat, not a bubble.
+                message["notice"] = notice
+            elif (transfer := transfer_metadata(local_type, decoded, message["side"] == "self")) is not None:
+                # Added 2026-12-12: who paid whom, how much and whether it was accepted, from the owner's side.
+                message["transfer"] = {key: transfer[key] for key in ("state", "amount", "memo")}
+                message["text"] = transfer["text"]
+            elif (red_packet := red_packet_metadata(local_type, decoded)) is not None:
+                message["redPacket"] = red_packet
+                message["kind"] = "other"
+                message["text"] = red_packet["greeting"] or red_packet["title"] or text
+            elif (forwarded := record_metadata(local_type, decoded)) is not None:
+                # Added 2026-12-02: a forwarded chat record opens to its entries, as in WeChat.
+                message["record"] = forwarded
+                message["text"] = forwarded["title"] or text
         # Modified by Know Your Friends, 2026-10-10: retain local-media metadata,
         # while keeping the legacy text/image/other contract for existing analysis.
         if media_kind(local_type):

@@ -6,7 +6,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>知己微信助手</title>
   <link rel="icon" type="image/png" href="/assets/app-icon.png">
+  <link rel="stylesheet" href="/plugin-sdk/web/design-tokens.css">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="conversation-groups.css">
   <link rel="stylesheet" href="plugin-host.css">
   <link rel="stylesheet" href="message-analysis.css">
   <link rel="stylesheet" href="media.css">
@@ -80,6 +82,7 @@
         </svg>
         <input type="text" id="searchInput" placeholder="搜索">
       </div>
+      <button type="button" id="btnSessionCategory" aria-haspopup="menu" aria-expanded="false" aria-label="会话分类">全部</button>
       <button type="button" class="btn-add-chat" id="btnAddConversation" title="会话目录尚未就绪" aria-label="添加会话" disabled>
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>
@@ -238,6 +241,7 @@
           <div class="settings-row">
             <span>主题外观</span>
             <select id="selectThemeMode">
+              <option value="system">跟随系统</option>
               <option value="dark">深色模式 (默认)</option>
               <option value="light">浅色模式 (白天)</option>
             </select>
@@ -605,6 +609,7 @@
   </div>
 </div>
 <div class="session-context-menu" id="sessionContextMenu" role="menu" aria-label="会话操作" hidden>
+  <button type="button" id="btnGroupConversation" role="menuitem" tabindex="-1">添加到分组…</button>
   <button type="button" id="btnPinConversation" role="menuitem" tabindex="-1">置顶</button>
   <button type="button" id="btnOpenConversationWindow" role="menuitem" tabindex="-1" hidden>在独立窗口中打开</button>
   <div class="session-context-divider" role="separator"></div>
@@ -668,6 +673,7 @@
 <script src="model-traces.js"></script>
 <script src="plugin-frame.js"></script>
 <script src="plugin-slots.js"></script>
+<script src="conversation-groups.js"></script>
 <script src="conversation-menu.js"></script>
 <script src="message-menu.js"></script>
 <script src="session-resize.js"></script>
@@ -679,4 +685,3 @@
 <script src="external-import-host.js"></script>
 </body>
 </html>
-

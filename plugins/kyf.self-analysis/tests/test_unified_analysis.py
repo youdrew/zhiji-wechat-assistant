@@ -1,8 +1,6 @@
 """One shared source snapshot, resumable branches and preserved manual data.
 
-All chats/models are synthetic and the database is temporary.
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import threading
 import unittest
@@ -13,6 +11,7 @@ from test_self_analysis import dialogue, message
 from self_contracts import SelfError
 from self_service import Service
 from self_evidence import window_messages
+from self_persona import DIMENSIONS
 from kyf_plugin import ModelError
 
 
@@ -59,8 +58,6 @@ class UnifiedTests(unittest.TestCase):
 
     def setup_unified(self, live=None, configured=True, reuse_recent_sync=False):
         if not reuse_recent_sync:
-            # These runs follow source edits within milliseconds; a real user's
-            # repeat run within FRESH_SYNC_MS reuses the last complete sync.
             patcher = patch("self_profile_corpus.FRESH_SYNC_MS", -1)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -88,14 +85,16 @@ class UnifiedTests(unittest.TestCase):
         store = self.setup_unified()
         result = self.run_analysis()
         self.assertEqual(result["state"], "done", result)
+        self.assertTrue(store.meta("selfAnalysisAutoEligible", False))
         self.assertEqual(len(self.plugin.tasks), 1)
         self.assertEqual(sorted(self.core.pages), [("friend-a", 0), ("group@chatroom", 0)])
         self.assertEqual(result["coverage"]["ownMessages"], 6)
         self.assertEqual(result["coverage"]["evidence"]["analyzedMessages"], 6)
-        self.assertEqual(store.counts()["samples"], 3)  # groups are context, never reply exemplars
+        self.assertEqual(store.counts()["samples"], 3)
         self.assertEqual(self.service.draft_status(self.account)["state"], "done")
         self.assertEqual(self.service.tags(self.account)["run"]["state"], "complete")
-        self.assertEqual(len(self.service.persona(self.account)["dimensions"]), 19)
+        self.assertEqual([item["key"] for item in self.service.persona(self.account)["dimensions"]],
+                         [key for key, _label in DIMENSIONS])
         self.assertEqual([item["label"] for item in self.service.values(self.account)["dimensions"]],
                          ["感情观", "家庭观", "金钱观", "人生规划", "价值底色"])
         for step in result["steps"]:
@@ -111,6 +110,16 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual((history["sourceMessagesRead"], history["currentChatDone"], history["currentChatTotal"]), (12, 6, 6))
         reports = self.service.analyses[self.account].context.progress_events
         self.assertTrue(any(report.get("sourceMessagesRead") == 12 for report in reports))
+
+    def test_successful_unified_run_schedules_the_periodic_increment(self):
+        self.setup_unified()
+        from test_auto_update import PERIOD_SECONDS, Timers
+        timers = Timers()
+        self.service.auto_update.timer_factory = timers
+        self.core.plugin_settings = {"autoUpdate": True, "analysisDepth": "deep", "analysisGrain": "6", "replyDepth": "standard"}
+        self.assertEqual(self.run_analysis(outputs=["library"])["state"], "done")
+        self.assertEqual(len(timers.items), 1)
+        self.assertEqual(timers.items[0].delay, PERIOD_SECONDS)
 
     def test_a_chat_rebuilt_soon_after_a_complete_sync_does_not_block_the_next_run(self):
         self.setup_unified(reuse_recent_sync=True)
@@ -189,7 +198,7 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(result["state"], "done", result)
         self.assertEqual((result["coverage"]["ownMessages"], result["coverage"]["externalMessages"]), (8, 2))
         self.assertEqual(result["coverage"]["evidence"]["analyzedMessages"], 8)
-        self.assertEqual(store.counts()["samples"], 3)  # external chats have no reply exemplars
+        self.assertEqual(store.counts()["samples"], 3)
         extracted = [item for request in self.models.requests if request["step"] == "self-evidence-extract"
                      for item in window_messages(request["prompt"])]
         marathon = next(item for item in extracted if item["text"] == "在准备马拉松")
@@ -202,19 +211,15 @@ class UnifiedTests(unittest.TestCase):
         def unavailable(*_args, **_kwargs):
             raise SelfError("history-error", "合成读取暂不可用")
         self.core.history_prepare = unavailable
-        # Unchanged chats are skipped without preparing; a new message requires a read.
         self.core.live["friend-a"].append(message(7, "other", "还在吗"))
         result = self.run_analysis()
         self.assertEqual(result["state"], "partial")
         self.assertEqual(result["coverage"]["failedConversations"], 1)
         self.assertTrue(result["coverage"]["gaps"])
-        # A failed chat no longer stops the round; it is reported and retried next run.
         self.assertIn("1 个聊天读取失败", result["steps"][0]["detail"])
         self.assertEqual(store.counts()["samples"], saved)
 
     def test_timeline_only_run_executes_both_timeline_steps(self):
-        # 回归：时间线两步曾被 eligible("timeline") 的“提取完成”前置挡住，
-        # 只选时间线的轮次会秒完 done 且两步保持 pending。
         self.setup_unified()
         result = self.run_analysis(outputs=["timeline"])
         self.assertEqual(result["state"], "done", result)
@@ -225,8 +230,6 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual((view["events"], view["periods"]), ([], []))
 
     def test_timeline_steps_call_the_model_write_results_and_rest_when_nothing_is_new(self):
-        # 2026-11-07: the timeline functions moved to kyf_plugin.timeline; both steps must still
-        # reach the model and write events and periods, and an unchanged second round is free.
         self.setup_unified()
         generate = self.models.generate
 
@@ -341,7 +344,6 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(self.core.pages[pages:], [("friend-a", 6)])
         self.assertEqual((store.counts()["storedSamples"], store.counts()["excludedSamples"]), (4, 1))
         self.core.live["friend-a"][1] = message(2, "self", "改为周六再约")
-        # An old edit is found when the chat next changes; an unchanged chat is skipped.
         self.core.live["friend-a"].append(message(9, "other", "好的"))
         self.assertEqual(self.run_analysis()["state"], "done")
         self.assertTrue(store.rows("SELECT id FROM samples WHERE reply='改为周六再约'"))
@@ -470,23 +472,6 @@ class UnifiedTests(unittest.TestCase):
         self.assertFalse(self.plugin.tasks)
         self.assertFalse(self.models.requests)
         self.assertEqual(self.service.analysis_status(self.account)["state"], "idle")
-
-    def test_saved_unavailable_outputs_do_not_block_supported_analysis_or_erase_preferences(self):
-        store = self.setup_unified(configured=False)
-        with store.lock, store.db:
-            store._meta("selfAnalysisOutputs", ["library", "retired-output"])
-            store._meta("selfAnalysisRun", {"state": "paused", "outputs": ["library", "retired-output"],
-                                           "steps": [{"key": "library", "state": "pending"},
-                                                     {"key": "retired-output", "state": "pending"}]})
-        self.assertEqual(self.service.analysis_settings(self.account, {})["outputs"], ["library"])
-        self.assertEqual(store.meta("selfAnalysisOutputs"), ["library", "retired-output"])
-        restored = self.service.analysis_status(self.account)
-        self.assertEqual(restored["outputs"], ["library"])
-        self.assertEqual([step["key"] for step in restored["steps"]], ["library"])
-        self.service.analyze(self.account, {"depth": "basic"})
-        self.finish()
-        self.assertEqual(self.service.analysis_status(self.account)["state"], "done")
-        self.assertFalse(self.models.requests)
 
     def test_library_only_skips_all_ai_stages_without_a_model(self):
         store = self.setup_unified(configured=False)

@@ -139,7 +139,7 @@
     "self.status": () => status,
     "self.analysisSettings": params => {
       if (params.outputs) throw new Error("分析设置可在客户端更改。");
-      return { outputs: ["profile", "tags", "timeline", "persona", "periods", "values", "worldview", "library"], depth: "deep" };
+      return { outputs: ["profile", "tags", "timeline", "persona", "periods", "attachment", "values", "worldview", "library"], depth: "deep" };
     },
     "self.analysisStatus": () => ({
       id: "demo-analysis", state: "done",
@@ -154,6 +154,13 @@
     "self.persona": () => data.persona,
     "self.values": () => data.values,
     "self.periods": () => data.personalityPeriods,
+    "self.trialFriends": () => ({ friends: [{ user: "demo-lin", name: "林沐" }, { user: "demo-su", name: "苏禾" }] }),
+    "self.attachment": () => ({ ...data.personalityPeriods, periods: data.personalityPeriods.periods.map((row, i) => ({
+      ...row, letters: ["安全"], target: { names: ["林沐"], confirmed: true, manual: true }, items: 9,
+      factors: {att_anx: { items: 3, total: 3, chats: 3, score: [3.7, 3.2, 3.5, 2.9, 2.6, 2.3][i] },
+        att_avo: { items: 6, total: 6, chats: 3, score: [3, 2.6, 2.8, 2.3, 2.4, 2.1][i] } }
+    })) }),
+    "self.attachmentDetail": () => ({ items: [] }),
     "self.periodDetail": periodDetail,
     "self.worldview": () => data.worldviewPeriods,
     "self.worldviewDetail": worldviewDetail,
@@ -188,7 +195,7 @@
   const byId = id => document.getElementById(id);
   byId("background").readOnly = true;
   byId("style").readOnly = true;
-  const readOnlyButtons = ".tl-month, .tl-mark, .kpc-p-value, button.kpc-p-seg, #analysisRun, #analysisMenuToggle";
+  const readOnlyButtons = ".attachment-picker button, .tl-month, .tl-mark, .kpc-p-value, button.kpc-p-seg, #analysisRun, #analysisMenuToggle";
   function disableEditing() {
     document.querySelectorAll(readOnlyButtons).forEach(button => {
       if (!button.disabled) button.disabled = true;
@@ -210,6 +217,7 @@
     });
   }
   window.addEventListener("DOMContentLoaded", () => {
+    if (location.hash === "#persona") { byId("tab-persona").click(); return; }
     byId("tab-trial").click();
     byId("query").value = "周末邀请";
     byId("trialInput").value = prompts[0][1];

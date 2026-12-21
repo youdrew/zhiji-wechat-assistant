@@ -122,6 +122,10 @@ class CoreClient:
                 if line.strip():
                     yield json.loads(line)
 
+    def confirmed_memories(self, account, user):
+        """Read only confirmed records for the active contact."""
+        return self.human(account, user)["memories"]
+
     def human(self, account, user):
         return self.get(f"human/{urllib.parse.quote(user, safe='')}", account=account)
 

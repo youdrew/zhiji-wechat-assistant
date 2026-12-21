@@ -1,7 +1,7 @@
 "use strict";
 // Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
 // Shared 性格分析 / 三观分析 charts for 自我剖析 and 知己分析 (added 2026-10-25).
-// The catalog mirrors plugin-sdk/python/kyf_plugin/persona.py, except that the Big Five and attachment are named
+// The catalog mirrors plugins/kyf_plugin/persona.py, except that the Big Five and attachment are named
 // as the charts show them (能量 for 外向性, 焦虑 for 依恋焦虑). Positions run from -1 (first end) to 1 (second end)
 // and come from the plugin; this file only draws them. No storage, no requests.
 (function (root) {
@@ -16,13 +16,33 @@
     moral_auth: ["权威", "轻视", "重视"], moral_sanct: ["圣洁", "轻视", "重视"], moral_liberty: ["自由", "轻视", "重视"],
     // 三观时间线 scores the pooled 道德基础 axis directly, so it has a key of its own.
     moral_bind: ["道德基础", "个人", "集体"],
-    // 知己分析 extension (2026-10-27): the friend-only two-ended dimensions. The type dimensions
-    // (humour, conflict) carry a fixed vocabulary instead of poles and live in TYPE_VOCAB.
+    // Shared extensions: cognition, emotion regulation, needs, relationship responsiveness,
+    // attribution, narrative identity, interpersonal behavior and Big Five facets.
     cog_need: ["认知需求", "低", "高"], cog_close: ["认知闭合", "低", "高"], locus: ["控制点", "内控", "外控"],
     optimism: ["气质性乐观", "悲观", "乐观"], time_focus: ["时间焦点", "当下", "未来"], time_past: ["过去态度", "消极", "积极"],
     self_constr: ["自我建构", "独立", "互依"], dialect: ["辩证思维", "低", "高"], direct: ["沟通直接性", "高语境", "低语境"],
     self_monitor: ["自我监控", "低", "高"], reject_sens: ["拒绝敏感性", "低", "高"], moral_scope: ["道德关怀范围", "窄", "宽"],
     val_enh: ["人生目标", "自我提升", "自我超越"],
+    er_reappraise: ["认知重评", "少用", "多用"], er_suppress: ["表达抑制", "少用", "多用"],
+    need_auto_sat: ["自主满足", "低", "高"], need_auto_frus: ["自主受挫", "低", "高"],
+    need_comp_sat: ["胜任满足", "低", "高"], need_comp_frus: ["胜任受挫", "低", "高"],
+    need_rel_sat: ["关系满足", "低", "高"], need_rel_frus: ["关系受挫", "低", "高"],
+    ppr_understand: ["被理解感", "低", "高"], ppr_validate: ["被认可感", "低", "高"], ppr_care: ["被关心感", "低", "高"],
+    cap_ac: ["主动建设回应", "少用", "多用"], attrib_internal: ["归因内部性", "外部", "内部"],
+    attrib_stable: ["归因稳定性", "暂时", "稳定"], attrib_global: ["归因整体性", "局部", "整体"],
+    narr_agency: ["叙事自主性", "弱", "强"], narr_communion: ["叙事联结性", "弱", "强"],
+    narr_redemption: ["救赎式叙事", "弱", "强"], narr_contamination: ["污染式叙事", "弱", "强"],
+    ipc_agency: ["互动主导性", "顺从", "主导"], ipc_communion: ["互动亲和性", "冷淡", "温暖"],
+    facet_imagination: ["想象力", "低", "高"], facet_art: ["艺术兴趣", "低", "高"], facet_feeling: ["情绪体验", "低", "高"],
+    facet_adventure: ["冒险尝试", "低", "高"], facet_intellect: ["智识兴趣", "低", "高"], facet_liberal: ["价值开放", "低", "高"],
+    facet_efficacy: ["自我效能", "低", "高"], facet_order: ["条理秩序", "低", "高"], facet_duty: ["责任担当", "低", "高"],
+    facet_achieve: ["成就追求", "低", "高"], facet_discipline: ["自律坚持", "低", "高"], facet_caution: ["谨慎周全", "低", "高"],
+    facet_friendly: ["友善待人", "低", "高"], facet_gregarious: ["社交偏好", "低", "高"], facet_assertive: ["表达主张", "低", "高"],
+    facet_activity: ["活动精力", "低", "高"], facet_excitement: ["刺激寻求", "低", "高"], facet_cheerful: ["愉悦热情", "低", "高"],
+    facet_trust: ["信任他人", "低", "高"], facet_morality: ["正直守规", "低", "高"], facet_altruism: ["利他助人", "低", "高"],
+    facet_cooperate: ["合作体谅", "低", "高"], facet_modesty: ["谦逊低调", "低", "高"], facet_sympathy: ["同情关怀", "低", "高"],
+    facet_anxiety: ["焦虑担忧", "低", "高"], facet_anger: ["易怒激动", "低", "高"], facet_depress: ["低落倾向", "低", "高"],
+    facet_selfcon: ["社交拘谨", "低", "高"], facet_impulse: ["冲动放纵", "低", "高"], facet_vulnerable: ["压力脆弱", "低", "高"],
   };
   const TYPE_VOCAB = { humor: ["亲和型", "自强型", "攻击型", "自嘲型"], conflict: ["竞争", "合作", "妥协", "回避", "迁就"] };
   // The diverging humour bars grow from the midpoint: the adaptive styles to the right, the others to the left.
@@ -62,15 +82,33 @@
       dims: ["moral_care", "moral_fair", "moral_liberty", "moral_loyal", "moral_auth", "moral_sanct"],
       pooled: { moral_care: -1, moral_fair: -1, moral_liberty: -1, moral_loyal: 1, moral_auth: 1, moral_sanct: 1 },
       extra: ["moral_scope"] },
-    // 知己分析 extension (2026-10-27). `friend: true` keeps these cards out of 自我剖析, which still
-    // uses the original catalog. Slider rows reuse the MBTI row style without the letter columns.
-    { id: "mind", tab: "personality", title: "认知与动机", kind: "rows", friend: true,
+    // Extended cards open inside disclosure groups so the first view stays compact.
+    // Slider rows reuse the MBTI row style without the letter columns.
+    { id: "mind", tab: "personality", title: "认知与动机", kind: "rows", selfGroup: "更多性格",
       dims: ["cog_need", "cog_close", "locus", "optimism"] },
-    { id: "expression", tab: "personality", title: "表达与思维", kind: "rows", friend: true,
+    { id: "expression", tab: "personality", title: "表达与思维", kind: "rows", selfGroup: "更多性格",
       dims: ["self_constr", "dialect", "direct", "self_monitor"] },
-    { id: "time", tab: "personality", title: "时间观", kind: "rows", friend: true, dims: ["time_focus", "time_past"] },
-    { id: "humor", tab: "personality", title: "幽默风格", kind: "diverge", friend: true, dims: ["humor"] },
-    { id: "conflict", tab: "personality", title: "冲突处理", kind: "heat", friend: true, dims: ["conflict"] },
+    { id: "time", tab: "personality", title: "时间观", kind: "rows", selfGroup: "更多性格", dims: ["time_focus", "time_past"] },
+    { id: "humor", tab: "personality", title: "幽默风格", kind: "diverge", selfGroup: "更多性格", dims: ["humor"] },
+    { id: "conflict", tab: "personality", title: "冲突处理", kind: "heat", selfGroup: "更多性格", dims: ["conflict"] },
+    { id: "emotion", tab: "personality", title: "情绪调节", kind: "rows", selfGroup: "更多性格",
+      dims: ["er_reappraise", "er_suppress"] },
+    { id: "needs", tab: "personality", title: "基本心理需要", kind: "rows", selfGroup: "更多性格",
+      dims: ["need_auto_sat", "need_auto_frus", "need_comp_sat", "need_comp_frus", "need_rel_sat", "need_rel_frus"] },
+    { id: "responsiveness", tab: "personality", title: "关系回应", kind: "rows", selfGroup: "更多性格",
+      dims: ["ppr_understand", "ppr_validate", "ppr_care", "cap_ac"] },
+    { id: "attribution", tab: "personality", title: "归因方式", kind: "rows", selfGroup: "更多性格",
+      dims: ["attrib_internal", "attrib_stable", "attrib_global"] },
+    { id: "narrative", tab: "personality", title: "叙事身份", kind: "rows", selfGroup: "更多性格",
+      dims: ["narr_agency", "narr_communion", "narr_redemption", "narr_contamination"] },
+    { id: "interpersonal", tab: "personality", title: "人际互动", kind: "rows", selfGroup: "更多性格",
+      dims: ["ipc_agency", "ipc_communion"] },
+    { id: "facets", tab: "personality", title: "大五细分", kind: "rows", selfGroup: "大五细分",
+      dims: ["facet_imagination", "facet_art", "facet_feeling", "facet_adventure", "facet_intellect", "facet_liberal",
+        "facet_efficacy", "facet_order", "facet_duty", "facet_achieve", "facet_discipline", "facet_caution",
+        "facet_friendly", "facet_gregarious", "facet_assertive", "facet_activity", "facet_excitement", "facet_cheerful",
+        "facet_trust", "facet_morality", "facet_altruism", "facet_cooperate", "facet_modesty", "facet_sympathy",
+        "facet_anxiety", "facet_anger", "facet_depress", "facet_selfcon", "facet_impulse", "facet_vulnerable"] },
   ];
   // Where an explicit self-report sits on its plane: [x, y] in the dimensions' own direction.
   const ATTACHMENT_SELF = { "安全型": [-0.5, -0.5], "焦虑型": [0.5, -0.5], "痴迷型": [0.5, -0.5], "回避型": [-0.5, 0.5],
@@ -170,7 +208,16 @@
   }
   // The extended friend dimensions reuse the MBTI row style without the letter columns: name, track, share.
   const SLIDERS = new Set(["cog_need", "cog_close", "locus", "optimism", "time_focus", "time_past",
-    "self_constr", "dialect", "direct", "self_monitor", "reject_sens", "moral_scope", "val_enh"]);
+    "self_constr", "dialect", "direct", "self_monitor", "reject_sens", "moral_scope", "val_enh",
+    "er_reappraise", "er_suppress", "need_auto_sat", "need_auto_frus", "need_comp_sat", "need_comp_frus",
+    "need_rel_sat", "need_rel_frus", "ppr_understand", "ppr_validate", "ppr_care", "cap_ac",
+    "attrib_internal", "attrib_stable", "attrib_global", "narr_agency", "narr_communion", "narr_redemption",
+    "narr_contamination", "ipc_agency", "ipc_communion", "facet_imagination", "facet_art", "facet_feeling",
+    "facet_adventure", "facet_intellect", "facet_liberal", "facet_efficacy", "facet_order", "facet_duty",
+    "facet_achieve", "facet_discipline", "facet_caution", "facet_friendly", "facet_gregarious", "facet_assertive",
+    "facet_activity", "facet_excitement", "facet_cheerful", "facet_trust", "facet_morality", "facet_altruism",
+    "facet_cooperate", "facet_modesty", "facet_sympathy", "facet_anxiety", "facet_anger", "facet_depress",
+    "facet_selfcon", "facet_impulse", "facet_vulnerable"]);
   function poleShare(key, item) {
     const x = item && typeof item.position === "number" ? item.position : null;
     if (x === null) return null;
@@ -294,8 +341,21 @@
   //   type: { text, title } when the caller already knows the letters the MBTI card should name }
   function render(container, data, onSelect) {
     const dims = data.dims || {}, reports = data.selfReports || {}, grid = el("div", "kpc-grid");
-    const friend = !!data.friend;
+    const friend = !!data.friend, disclosures = new Map();
     for (const card of CARDS.filter(item => item.tab === data.tab && (!item.friend || friend))) {
+      let host = grid;
+      if (card.selfGroup) {
+        if (!disclosures.has(card.selfGroup)) {
+          const details = el("details", "kpc-disclosure"), summary = el("summary", "", card.selfGroup);
+          const nested = el("div", "kpc-grid");
+          add(details, summary, nested);
+          disclosures.set(card.selfGroup, [details, nested]);
+          add(grid, details);
+        }
+        const [details, nested] = disclosures.get(card.selfGroup);
+        if (data.selected === card.id) details.open = true;
+        host = nested;
+      }
       const node = el("button", "kpc-card");
       node.type = "button";
       node.setAttribute("aria-pressed", String(data.selected === card.id));
@@ -338,7 +398,7 @@
         } else body = plane(card, dims, selfMark(card, reports));
       }
       add(node, head, body);
-      add(grid, node);
+      add(host, node);
     }
     container.replaceChildren(grid);
   }

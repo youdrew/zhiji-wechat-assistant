@@ -3536,3 +3536,142 @@ html.chat-window .nav-rail,
 html.chat-window #sessionPane,
 html.chat-window #databaseLoading,
 html.chat-window #startupOverlay { display: none !important; }
+
+body .msg-item .msg-content-wrap .msg-bubble.msg-red-packet-card {
+  width: 240px;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg-bubble-left);
+  color: var(--text-bubble-left);
+}
+.msg-item .msg-bubble.msg-red-packet-card::before, .msg-item .msg-bubble.msg-red-packet-card::after { content: none; }
+.msg-red-packet-body {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 76px;
+  box-sizing: border-box;
+  padding: 14px;
+  background: var(--zj-intent-accent);
+  color: var(--zj-ink);
+}
+.msg-red-packet-icon { flex: none; font-size: 34px; line-height: 1; }
+.msg-red-packet-greeting {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.msg-red-packet-footer { display: block; padding: 6px 12px; color: var(--text-muted); font-size: var(--zj-font-caption); }
+/* Forwarded chat record (2026-12-02): the link card's frame, opened into a record list. */
+button.msg-record-card { border: 0; font-family: inherit; text-align: start; cursor: pointer; }
+.msg-record-preview { display: flex; flex-direction: column; gap: 2px; }
+.msg-record-line {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: var(--zj-font-small);
+  line-height: 1.45;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.msg-record-card:focus-visible { outline: 2px solid var(--color-green); outline-offset: 3px; }
+.msg-record-dialog {
+  box-sizing: border-box;
+  margin: auto;
+  width: min(520px, calc(100vw - 56px));
+  height: min(680px, calc(100vh - 56px));
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-chat);
+  color: var(--text-main);
+}
+.msg-record-dialog[open] { display: flex; flex-direction: column; }
+.msg-record-dialog::backdrop { background: var(--zj-media-backdrop); }
+.msg-record-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.msg-record-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--zj-font-medium);
+  font-weight: 500;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.msg-record-back, .msg-record-close {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.msg-record-back:is(:hover, :focus-visible), .msg-record-close:is(:hover, :focus-visible) { background: var(--bg-rail-hover); color: var(--text-main); }
+.msg-record-list { flex: 1; overflow-y: auto; padding: 0 24px 16px; }
+.msg-record-entry { padding: 12px 0; border-bottom: 1px solid var(--border-subtle); }
+.msg-record-entry:last-child { border-bottom: 0; }
+.msg-record-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 4px;
+  color: var(--text-muted);
+  font-size: var(--zj-font-caption);
+}
+.msg-record-sender { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.msg-record-time { flex: none; }
+.msg-record-text { line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.msg-record-nested {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 240px;
+  max-width: 100%;
+  padding: 10px 12px 8px;
+  border: 0;
+  border-radius: var(--zj-radius-sm);
+  background: var(--bg-bubble-left);
+  color: var(--text-bubble-left);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.msg-record-nested-label { padding-top: 6px; border-top: 1px solid var(--border-subtle); color: var(--text-muted); font-size: var(--zj-font-caption); }
+.msg-record-empty { color: var(--text-muted); text-align: center; }
+/* A pat ("拍一拍") is a centred grey tip, without avatar or bubble. */
+.msg-item.msg-notice-item {
+  align-self: center;
+  max-width: 80%;
+  justify-content: center;
+}
+.msg-notice {
+  color: var(--text-muted);
+  font-size: var(--zj-font-caption);
+  line-height: 1.5;
+  text-align: center;
+  word-break: break-word;
+  user-select: text;
+}
+.msg-text-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.msg-link-card:focus-visible, .msg-text-link:focus-visible {
+  outline: 2px solid var(--color-green);
+  outline-offset: 3px;
+}

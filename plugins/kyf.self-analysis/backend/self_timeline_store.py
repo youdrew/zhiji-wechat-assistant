@@ -1,13 +1,6 @@
 """Account-local storage for 自我剖析·时间线: events, periods, tracks and the user's edits.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-
-Timeline shares the account database but not its tables, like the tag store: it
-reads every chat through the shared snapshot, and clearing the reply library
-leaves it alone. Automatic events are rebuilt by each organize pass; the user's
-edits are anchored to evidence message-id sets (doc 4.2), so a re-analysis that
-finds the same evidence keeps the user's words.
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import threading
 
@@ -15,7 +8,6 @@ from kyf_plugin.timeline import COLORS, IMPORTANCE, KINDS, PRECISIONS, STATUSES,
 
 from self_contracts import SelfError, now_ms
 
-# 内置 10 类主线；提取提示词依赖这份目录，内置主线不能删除或改名，但可以隐藏。
 BUILTIN_TRACKS = ("学业", "工作事业", "居住迁移", "感情婚恋", "家庭亲人", "健康", "旅行出行", "兴趣成就", "重大财务", "其他")
 OVERVIEW_TRACKS = BUILTIN_TRACKS[:6]
 NAME_CHARS = 8
@@ -58,7 +50,6 @@ CREATE TABLE IF NOT EXISTS timeline_undo(
 """
 
 EDIT_ACTIONS = ("confirm", "unconfirm", "edit", "delete", "restore", "add", "merge", "detach", "visible")
-# 用户修改只落在这三张表；撤销日志按主键记录它们被改动前的整行。
 UNDO_TABLES = {"timeline_edits": "id", "timeline_deleted": "event_id", "timeline_tracks": "name"}
 UNDO_LIMIT = 200
 
@@ -102,7 +93,6 @@ class TimelineStore:
             self._meta("run", run)
             return run
 
-    # Extraction cache and checkpoint -------------------------------------------------------------------------------
     def cache_get(self, fingerprint):
         rows = self.rows("SELECT payload FROM timeline_cache WHERE fingerprint=?", (fingerprint,))
         return json.loads(rows[0]["payload"]) if rows else None
@@ -120,18 +110,45 @@ class TimelineStore:
                                 [(position, item["id"], fingerprint, json.dumps(item, ensure_ascii=False), fingerprint, fingerprint)
                                  for position, fingerprint, item in rows])
 
-    def activate(self):
+    def clear_staging(self):
         with self.lock, self.db:
+            self.db.execute("DELETE FROM timeline_staging")
+
+    def activate(self, revision=None):
+        """Publish the staged rows; with ``revision``, they replace the active snapshot of that corpus."""
+        with self.lock, self.db:
+            if revision is not None:
+                self.db.execute("DELETE FROM timeline_active")
+                self._meta("corpusRevision", revision)
             self.db.execute("INSERT INTO timeline_active SELECT * FROM timeline_staging ORDER BY position")
             self.db.execute("DELETE FROM timeline_staging")
-            # Publish the marker in the same transaction as the staged rows. A
-            # crash must never leave an empty active snapshot marked prepared.
+            self._meta("stagedRoom", (self.meta("settings") or {}).get("room"))
             self._meta("prepared", True)
 
     def reset_active(self):
         with self.lock, self.db:
             self.db.execute("DELETE FROM timeline_active")
             self.db.execute("DELETE FROM timeline_staging")
+
+    def retune(self, settings):
+        """Only the model or its budget changed and the room did not shrink."""
+        with self.lock, self.db:
+            self.recover_failed()
+            self._meta("settings", settings)
+
+    def drop_unfinished(self, settings):
+        """The budget shrank: keep whole finished messages, drop everything else."""
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM timeline_staging")
+            self.db.execute(
+                "DELETE FROM timeline_active WHERE message_id IN ("
+                "SELECT a.message_id FROM timeline_active a "
+                "LEFT JOIN timeline_cache c ON c.fingerprint=a.fingerprint "
+                "GROUP BY a.message_id "
+                "HAVING min(a.done)=0 OR sum(CASE WHEN c.fingerprint IS NULL THEN 1 ELSE 0 END)>0)")
+            self._meta("settings", settings)
+            self._meta("prepared", False)
+            return self.rows("SELECT coalesce(max(position),-1) last FROM timeline_active")[0]["last"] + 1
 
     def pending(self, limit=96, exclude=()):
         parts = ",".join("?" for _ in exclude)
@@ -174,7 +191,6 @@ class TimelineStore:
     def active_counts(self):
         return self.rows("SELECT count(*) total,coalesce(sum(done),0) done FROM timeline_active")[0]
 
-    # Automatic results --------------------------------------------------------------------------------------------
     def replace_events(self, events):
         with self.lock, self.db:
             self.db.execute("DELETE FROM timeline_events")
@@ -225,7 +241,6 @@ class TimelineStore:
                 "endMs": row["end_ms"], "precision": row["precision"], "ongoing": bool(row["ongoing"]),
                 "lastMs": row["last_ms"], "evidence": json.loads(row["evidence"])}
 
-    # User edits, anchored to evidence message-id sets ----------------------------------------------------------------
     def edits(self, target=None):
         sql = "SELECT * FROM timeline_edits" + (" WHERE target=?" if target else "") + " ORDER BY updated_ms,id"
         values = (target,) if target else ()
@@ -236,7 +251,6 @@ class TimelineStore:
             raise SelfError("invalid-request", "时间线修改不正确")
         with self.lock, self.db:
             if action == "unconfirm":
-                # 取消确认不删用户的字段：有字段就降级为 edited，没有才整行移除（doc 4.1/4.2）。
                 row = self.rows("SELECT fields FROM timeline_edits WHERE id=? AND target=?", (identifier, target))
                 if row and json.loads(row[0]["fields"]):
                     self.db.execute("UPDATE timeline_edits SET state='edited',updated_ms=? WHERE id=? AND target=?",
@@ -244,7 +258,6 @@ class TimelineStore:
                 else:
                     self.db.execute("DELETE FROM timeline_edits WHERE id=? AND target=?", (identifier, target))
             elif action == "confirm":
-                # 确认只提升状态，绝不覆盖已有 fields（确认与编辑是两个独立操作）。
                 row = self.rows("SELECT fields FROM timeline_edits WHERE id=? AND target=?", (identifier, target))
                 if row:
                     self.db.execute("UPDATE timeline_edits SET state='confirmed',updated_ms=? WHERE id=? AND target=?",
@@ -257,15 +270,12 @@ class TimelineStore:
             elif action == "restore":
                 self.db.execute("DELETE FROM timeline_edits WHERE id=? AND target=?", (identifier, target))
                 if target == "event":
-                    # 恢复事件必须同时清掉删除锚点，否则重建后又被隐藏。
                     self.db.execute("DELETE FROM timeline_deleted WHERE event_id=?", (identifier,))
             elif action == "delete" and target == "period":
-                # 时期每次整理都会重建，删除按依据集合锚定，在读取时隐藏。
                 self.db.execute("INSERT OR REPLACE INTO timeline_edits(id,target,anchors,track,state,fields,updated_ms) "
                                 "VALUES(?,?,?,?,?,?,?)",
                                 (identifier, target, json.dumps(sorted(set(anchors))), track, "deleted", "{}", now_ms()))
             elif action == "delete":
-                # 真实事件走 timeline_deleted（add_deleted）；这里顺带清掉手动事件的编辑行。
                 self.db.execute("DELETE FROM timeline_edits WHERE id=? AND target=?", (identifier, target))
             elif action == "visible":
                 self.db.execute("DELETE FROM timeline_edits WHERE id=? AND target='track' AND state='visible'", (identifier,))
@@ -292,7 +302,6 @@ class TimelineStore:
             self.db.execute("DELETE FROM timeline_deleted WHERE event_id=?", (event_id,))
             self.bump()
 
-    # Undo journal: the page's Ctrl+Z and MCP share it, so it lives with the edits. ------------------------------------
     def _journal(self):
         return UndoJournal(self.db, self.lock, "timeline_undo", UNDO_TABLES, on_change=self.bump)
 
@@ -314,7 +323,6 @@ class TimelineStore:
         return {row["id"]: set(json.loads(row["anchors"])) for row in
                 self.rows("SELECT id,anchors FROM timeline_edits WHERE target='event' AND state IN ('confirmed','edited')")}
 
-    # Tracks ---------------------------------------------------------------------------------------------------------
     def tracks(self):
         return [{"name": row["name"], "builtin": bool(row["builtin"]), "color": row["color"],
                  "description": row["description"], "visible": bool(row["visible"])}
@@ -338,7 +346,6 @@ class TimelineStore:
                 self.db.execute("INSERT INTO timeline_tracks(name,builtin,position,color,description,visible,updated_ms) "
                                 "VALUES(?,0,0,?,?,1,?)", (name, color, description or "", now_ms()))
             elif row[0]["builtin"]:
-                # 内置主线只允许隐藏；改名与颜色由提取目录固定。
                 if description is not None or color is not None:
                     raise SelfError("invalid-request", "内置主线不能改名或改颜色，可以从总览条上隐藏")
                 if visible is not None:

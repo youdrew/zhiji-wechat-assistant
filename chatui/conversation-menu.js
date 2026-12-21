@@ -4,7 +4,7 @@
   "use strict";
 
   const attachedRows = new WeakSet();
-  let config = null, menu = null, pinButton = null, windowButton = null, deleteButton = null;
+  let config = null, menu = null, pinButton = null, windowButton = null, deleteButton = null, groupButton = null;
   let target = null, initialized = false;
   const storageKey = account => `conversation-pins-v1:${account}`;
   const epoch = state => state.conversationSelectionEpoch ?? 0;
@@ -78,9 +78,10 @@
     if (!target) return;
     if (!validTarget()) { close(); return; }
     pinButton.textContent = isPinned(config.state.sessions.get(target.user)) ? "取消置顶" : "置顶";
+    if (groupButton) groupButton.hidden = !host.ConversationGroups?.available();
     if (windowButton) windowButton.hidden = typeof config.openChatWindow !== "function";
   }
-  const menuItems = () => [pinButton, windowButton, deleteButton].filter(item => item && !item.hidden);
+  const menuItems = () => [groupButton, pinButton, windowButton, deleteButton].filter(item => item && !item.hidden);
 
   function open(row, x, y) {
     close();
@@ -171,6 +172,13 @@
     initialized = true;
     menu.hidden = true;
     pinButton.addEventListener("click", togglePin);
+    groupButton = config.byId("btnGroupConversation") || null;
+    groupButton?.addEventListener("click", () => {
+      if (!validTarget() || groupButton.hidden) { close(); return; }
+      const captured = target, anchor = groupButton.getBoundingClientRect();
+      close();
+      host.ConversationGroups.openFor(captured, anchor);
+    });
     windowButton?.addEventListener("click", openWindow);
     deleteButton.addEventListener("click", removeConversation);
     menu.addEventListener("contextmenu", event => event.preventDefault());

@@ -6,6 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>自我剖析</title>
+  <link rel="stylesheet" href="/plugin-sdk/web/design-tokens.css">
   <link rel="stylesheet" href="/plugin-sdk/web/persona-charts.css">
   <link rel="stylesheet" href="page.css">
   <link rel="stylesheet" href="/plugin-sdk/web/timeline.css">
@@ -19,14 +20,14 @@
         <button id="analysisPause" type="button" hidden>暂停</button>
         <div id="analysisSplit" class="split"><button id="analysisRun" type="button" class="primary" disabled>开始分析</button><button id="analysisMenuToggle" type="button" class="primary split-toggle" aria-label="选择分析内容和深度" aria-haspopup="true" aria-expanded="false" aria-controls="analysisMenu" disabled><span aria-hidden="true">▾</span></button></div>
         <div id="analysisMenu" class="popover analysis-menu" hidden>
-          <fieldset class="analysis-outputs"><legend>分析内容</legend><label><input id="analysisOutput-profile" type="checkbox" checked disabled>本人资料</label><label><input id="analysisOutput-tags" type="checkbox" checked disabled>标签</label><label><input id="analysisOutput-timeline" type="checkbox" checked disabled>时间线</label><label><input id="analysisOutput-persona" type="checkbox" checked disabled>性格</label><label><input id="analysisOutput-periods" type="checkbox" disabled>性格时间线</label><label><input id="analysisOutput-worldview" type="checkbox" disabled>三观时间线</label><label><input id="analysisOutput-values" type="checkbox" checked disabled>三观</label><label><input id="analysisOutput-library" type="checkbox" checked disabled>表达知识库</label></fieldset>
+          <fieldset class="analysis-outputs"><legend>分析内容</legend><label><input id="analysisOutput-profile" type="checkbox" checked disabled>本人资料</label><label><input id="analysisOutput-tags" type="checkbox" checked disabled>标签</label><label><input id="analysisOutput-timeline" type="checkbox" checked disabled>时间线</label><label><input id="analysisOutput-persona" type="checkbox" checked disabled>性格</label><label><input id="analysisOutput-periods" type="checkbox" disabled>性格时间线</label><label><input id="analysisOutput-attachment" type="checkbox" disabled>依恋时间线</label><label><input id="analysisOutput-worldview" type="checkbox" disabled>三观时间线</label><label><input id="analysisOutput-values" type="checkbox" checked disabled>三观</label><label><input id="analysisOutput-library" type="checkbox" checked disabled>表达知识库</label></fieldset>
           <div class="depth-row"><span>分析深度</span><button id="analysisDepthSettings" type="button" class="link" title="在插件设置中更改">深度</button></div>
           <div id="analysisModelHint" class="hint" hidden><span>尚未配置回复模型，只能整理表达知识库。</span><button id="analysisModelSettings" type="button" class="link">去设置</button></div>
         </div>
         <section id="analysisPanel" class="popover analysis-panel" aria-label="分析进度" hidden>
           <div class="panel-head"><h2>分析进度</h2><button id="analysisPanelClose" type="button" class="plain" aria-label="关闭">×</button></div>
           <progress id="analysisProgress" aria-label="当前阶段进度" hidden></progress><ol id="analysisSteps" class="analysis-steps" aria-label="分析步骤"></ol>
-          <details id="judgeShadowPanel"><summary>判断评估</summary><button id="judgeShadowRefresh" type="button" class="plain">读取</button><p id="judgeShadowSummary" class="help" role="status" hidden></p></details>
+          <div id="analysisCoverage" class="analysis-coverage" hidden><p id="analysisCoverageText"></p><p id="analysisGaps" hidden></p></div>
         </section>
       </div>
     </header>
@@ -46,23 +47,23 @@
           <div><label for="background">背景与自述</label><textarea id="background" rows="8" maxlength="4000" placeholder="身份、性格、兴趣、相处偏好" disabled></textarea></div>
           <div><label for="style">表达偏好</label><textarea id="style" rows="8" maxlength="4000" placeholder="回复长短、语气、常用说法，或想改进的地方" disabled></textarea></div>
         </div>
+        <p id="profileLoading" class="help zj-loading" role="status" hidden>正在读取本人资料…</p>
         <div id="profileError" class="notice error" role="alert" hidden></div>
-        <div id="latestProfile" class="latest-profile" hidden><h3>最新保存的资料</h3><h4>背景与自述</h4><p id="latestBackground" class="preserve"></p><h4>表达偏好</h4><p id="latestStyle" class="preserve"></p></div>
-        <div class="actions"><button id="draftProfile" type="button" hidden>统一分析</button><button id="pauseDraft" type="button" hidden>暂停分析</button><button id="saveProfile" type="button" class="primary" disabled>保存</button><button id="reloadProfile" type="button" hidden>读取最新资料</button><span id="profileMessage" class="help" role="status"></span></div>
+        <details id="latestProfile" class="latest-profile" hidden><summary>最新保存的资料</summary><h4>背景与自述</h4><p id="latestBackground" class="preserve"></p><h4>表达偏好</h4><p id="latestStyle" class="preserve"></p></details>
+        <div class="actions"><button id="pauseDraft" type="button" hidden>暂停分析</button><button id="saveProfile" type="button" class="primary" disabled>保存</button><button id="reloadProfile" type="button" hidden>读取最新资料</button><span id="profileMessage" class="help" role="status"></span></div>
         <progress id="draftProgress" aria-label="初稿生成进度" hidden></progress>
-        <section id="draftCoverage" class="draft-coverage" aria-label="本地累计覆盖范围" hidden><h3 id="draftCoverageTitle">本地累计覆盖范围</h3><p id="draftReadCoverage" class="help"></p><p id="draftModelCoverage" class="help"></p><p id="draftBatchCoverage" class="help"></p><p id="draftGaps" class="help" hidden></p><p class="help">显示截至最近同步的本地累计快照，包含已有文字与分析。无法恢复本机已缺失的聊天；图片、语音等非文字不参与本人资料分析。</p></section>
         <div id="draftPanel" class="latest-profile" hidden><h3>AI 初稿</h3><div id="draftBackgroundBlock"><h4>背景与自述</h4><p id="draftBackground" class="preserve"></p><button id="useDraftBackground" type="button">替换</button></div><div id="draftStyleBlock"><h4>表达偏好</h4><p id="draftStyle" class="preserve"></p><button id="useDraftStyle" type="button">替换</button></div><div class="actions"><button id="closeDraft" type="button">关闭</button></div></div>
       </section>
       <section id="panel-tags" class="tab-panel split-panel" role="tabpanel" aria-labelledby="tab-tags" tabindex="0" hidden>
         <section class="pane" aria-labelledby="tagsTitle">
-          <header class="pane-head"><h2 id="tagsTitle">我的标签</h2><span class="head-actions"><button id="addTag" type="button" class="plain" disabled>添加</button><button id="tagsRun" type="button" hidden>统一分析</button></span></header>
+          <header class="pane-head"><h2 id="tagsTitle">我的标签</h2><span class="head-actions"><button id="addTag" type="button" class="plain" disabled>添加</button></span></header>
           <div id="tagForm" class="tag-form" hidden><label class="sr-only" for="tagName">标签名称</label><input id="tagName" maxlength="20" placeholder="标签名称"><label class="sr-only" for="tagCategory">类别</label><select id="tagCategory"></select><button id="saveTag" type="button" class="primary">添加</button><button id="cancelTag" type="button">取消</button></div>
           <div id="tagsStatus" class="pane-status" hidden><progress id="tagsProgress" aria-label="标签分析进度" hidden></progress><p id="tagsMessage" class="help" role="status"></p></div>
           <div id="tagModelHint" class="hint" hidden><span>尚未配置回复模型</span><button id="tagModelSettings" type="button" class="link">去设置</button></div>
           <p class="help tag-guide">“仅提及”“偶尔参与”不代表兴趣，消息数量仅作统计。</p>
           <p id="tagsReview" class="help tag-review" role="status" hidden>旧标签尚未区分提及与兴趣，请从顶部开始分析复核；你的确认、删除和添加会保留。</p>
           <div id="tagList" class="tag-list"></div>
-          <div id="tagsEmpty" class="pane-empty" hidden><p id="tagsEmptyText">从顶部开始分析，区分聊天中的提及、参与、兴趣与个人特征</p><button id="tagsStart" type="button" hidden>统一分析</button></div>
+          <div id="tagsEmpty" class="pane-empty" hidden><p id="tagsEmptyText">从顶部开始分析，区分聊天中的提及、参与、兴趣与个人特征</p></div>
         </section>
         <section class="pane" aria-labelledby="tagTitle">
           <header class="pane-head"><h2 id="tagTitle">依据</h2><span id="tagActions" class="head-actions" hidden><button id="confirmTag" type="button" class="plain">确认</button><button id="deleteTag" type="button" class="plain danger">删除</button></span></header>
@@ -87,6 +88,8 @@
         <div class="persona-status"><p id="personaMessage" class="help" role="status" hidden></p><button id="personaReload" type="button" class="plain" hidden>读取最新</button></div>
         <div class="period-context"><p id="personaPeriodContext" class="help"></p><button id="personaPeriodSettings" type="button" class="plain">时间尺度设置</button></div>
         <div id="personaPeriods" class="persona-charts"></div><div id="personaPeriodEdit"></div><p id="personaPeriodLine" class="help" hidden></p><div id="personaPeriodDetail" class="persona-list"></div>
+        <p id="attachmentPeriodContext" class="help period-context-line" hidden></p>
+        <div id="attachmentPeriods" class="persona-charts"></div><div id="attachmentEdit"></div><p id="attachmentTarget" class="help" hidden></p><div id="attachmentPicker"></div><p id="attachmentLine" class="help" hidden></p><div id="attachmentDetail" class="persona-list"></div>
         <p id="personaChartContext" class="help period-context-line" hidden></p><div id="personaCharts" class="persona-charts"></div><div id="personaList" class="persona-list"></div>
       </section>
       <section id="panel-values" class="tab-panel" role="tabpanel" aria-labelledby="tab-values" tabindex="0" hidden>
@@ -97,8 +100,7 @@
         <details id="valuesHistory" class="opinion-history"><summary>全历史三观分析与依据</summary><div id="valuesList" class="persona-list values-items"></div></details>
       </section>
       <section id="panel-build" class="tab-panel" role="tabpanel" aria-labelledby="tab-build" tabindex="0" hidden>
-        <p class="help">由顶部统一分析整理，下面显示表达样本与本地检索进度。</p>
-        <dl class="metrics"><div><dt>发现私聊</dt><dd id="conversationCount">—</dd></div><div><dt>已整理私聊</dt><dd id="processedCount">—</dd></div><div><dt>已读消息</dt><dd id="messageCount">—</dd></div><div><dt>可用样本</dt><dd id="sampleCount">—</dd></div><div><dt>待重试</dt><dd id="failedCount">—</dd></div></dl>
+        <details id="buildTechnical" class="technical-status"><summary>技术状态</summary><dl class="metrics"><div><dt>发现私聊</dt><dd id="conversationCount">—</dd></div><div><dt>已整理私聊</dt><dd id="processedCount">—</dd></div><div><dt>已读消息</dt><dd id="messageCount">—</dd></div><div><dt>可用样本</dt><dd id="sampleCount">—</dd></div><div><dt>待重试</dt><dd id="failedCount">—</dd></div></dl></details>
         <progress id="progress" aria-label="私聊整理进度" hidden></progress>
         <p class="status-line"><span id="buildState" class="badge">待检查</span><span id="buildMessage" role="status"></span></p>
         <p id="coverageMessage" class="help" hidden></p>
@@ -120,10 +122,18 @@
           <div id="samples" class="samples"></div>
         </section>
         <section class="pane chat" aria-labelledby="chatTitle">
-          <header class="pane-head"><h2 id="chatTitle">模拟对话</h2><button id="clearTrial" type="button" class="plain" disabled>清空</button></header>
+          <header class="pane-head"><h2 id="chatTitle">模拟对话</h2><span class="trial-friend"><label class="sr-only" for="trialFriend">以哪位好友的身份聊天</label><input id="trialFriend" list="trialFriendList" placeholder="不选好友" autocomplete="off" maxlength="80"><datalist id="trialFriendList"></datalist></span><button id="clearTrial" type="button" class="plain" disabled>清空</button></header>
           <div id="chatLog" class="chat-log" role="log" aria-live="polite"><p id="chatEmpty" class="chat-empty">以好友身份发消息，看看你会怎么回</p></div>
           <div id="modelHint" class="hint" hidden><span>尚未配置回复模型</span><button id="modelSettings" type="button" class="link">去设置</button></div>
-          <div class="composer"><label class="sr-only" for="trialInput">以好友身份发消息</label><textarea id="trialInput" rows="3" maxlength="1000" placeholder="以好友的身份发消息，换行分条" disabled></textarea><div class="composer-bar"><span id="trialMessage" class="help" role="status"></span><button id="trialSend" type="button" class="primary" disabled>发送</button></div></div>
+          <div class="composer">
+            <div class="composer-tools"><button id="trialStickerToggle" type="button" class="plain" aria-expanded="false" aria-controls="trialStickerPanel">表情</button></div>
+            <div id="trialStickerPanel" class="trial-stickers" hidden>
+              <label>选择表情图片（最多 6 张）<input id="trialStickerFiles" type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp"></label>
+              <div id="trialStickerChoices"></div><span id="trialStickerStatus" role="status"></span>
+            </div>
+            <label class="sr-only" for="trialInput">以好友身份发消息</label><textarea id="trialInput" rows="3" maxlength="1000" disabled></textarea>
+            <div class="composer-bar"><span id="trialMessage" class="help" role="status"></span><button id="trialSend" type="button" class="primary" disabled>发送</button></div>
+          </div>
         </section>
       </section>
     </div>

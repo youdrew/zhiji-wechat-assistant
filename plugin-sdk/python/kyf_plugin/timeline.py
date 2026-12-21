@@ -34,7 +34,7 @@ COLORS = ("#07c160", "#576b95", "#c2841c", "#b05a4a", "#7f77dd", "#3d8f8a", "#9a
 PRECISION_RANK = {"unknown": 0, "about": 1, "year": 2, "season": 3, "month": 4, "day": 5}
 # 非相对表达由模型推断，精度降一级（doc 2.2）。
 PRECISION_LOWER = {"day": "month", "month": "season", "season": "year", "year": "about", "about": "unknown"}
-# 归并只比较同一主线的候选，按时间排序后小批交给模型。一次归并请求最多给模型的候选数：几百个一组时模型只挑出零星几对（实测 471 个只合了 39 个）。
+# 按主线和时间顺序分批归并候选，避免同一次请求中有过多候选。
 MERGE_CHUNK = 40
 # 同主线、同类型、同标题且相隔不超过这么多月的候选直接视为同一件事，不问模型。
 SAME_TITLE_MONTHS = 6

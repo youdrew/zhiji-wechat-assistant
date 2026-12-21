@@ -1,7 +1,6 @@
 """One resumable account task over one verified, incremental chat snapshot.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import sqlite3
 import threading
 import time
@@ -11,20 +10,18 @@ from self_contracts import SelfError, now_ms
 from self_library import ReplyLibrary
 from self_model import Job, failure, retry_unavailable, transient
 from self_profile_corpus import ProfileCorpus, Reader
+from self_auto_update import mark_completed
 from self_progress import progress_step, timed_view
 
-OUTPUTS = ("profile", "tags", "timeline", "persona", "periods", "worldview", "values", "library")
-# 既有账号未保存过选择时保持原默认五项；时间线和两条时期时间线只在被勾选后运行。
+OUTPUTS = ("profile", "tags", "timeline", "persona", "periods", "attachment", "worldview", "values", "library")
 DEFAULT_OUTPUTS = ("profile", "tags", "persona", "values", "library")
 AI_OUTPUTS = ("profile", "tags", "persona", "values")
 TIMELINE_KEYS = ("timeline-extract", "timeline")
 STEPS = (("history", "同步聊天记录"), ("library", "整理表达知识库"), ("evidence", "提取分析依据"), ("profile", "本人资料"),
          ("tags", "标签分析"), ("timeline-extract", "时间线提取"), ("timeline", "整理时间线"),
-         ("persona", "性格分析"), ("periods", "性格时间线"),
+         ("persona", "性格分析"), ("periods", "性格时间线"), ("attachment", "依恋时间线"),
          ("worldview", "三观时间线"), ("values", "三观分析"),
          ("semantic", "完善语义索引"))
-# A stage hit by a Core blip or a busy model service resumes from its saved
-# progress after a pause instead of stopping the whole overnight run.
 STAGE_RETRIES, STAGE_RETRY_SECONDS = 6, (20, 40, 60, 120, 180, 300)
 SOURCE_ERRORS = {"account-changed", "account-unavailable", "source-changed", "core-unavailable", "stale-corpus",
                  "history-unverified", "verification-unavailable"}
@@ -37,18 +34,11 @@ def selected_outputs(value, allow_empty=False):
     return [key for key in OUTPUTS if key in value]
 
 
-def saved_outputs(store):
-    value = store.meta("selfAnalysisOutputs", list(DEFAULT_OUTPUTS))
-    return [key for key in OUTPUTS if key in value] if isinstance(value, list) else list(DEFAULT_OUTPUTS)
-
-
 def saved_view(store):
     saved = store.meta("selfAnalysisRun", {})
     if not saved:
         return {"state": "idle", "steps": [], "depth": store.meta("profileDraftDepth", "deep"),
-                "outputs": saved_outputs(store)}
-    saved = {**saved, "outputs": [key for key in saved.get("outputs", DEFAULT_OUTPUTS) if key in OUTPUTS],
-             "steps": [step for step in saved.get("steps", []) if step.get("key") in dict(STEPS)]}
+                "outputs": store.meta("selfAnalysisOutputs", list(DEFAULT_OUTPUTS))}
     if saved.get("state") == "running":
         saved = {**saved, "state": "interrupted", "error": "上次分析已中断，进度已保留，可以继续"}
         saved["steps"] = [{**step, "state": "pending" if step["state"] == "running" else step["state"]}
@@ -136,8 +126,7 @@ class AnalysisRun(Job):
                 store.db.execute("UPDATE profile_corpus_conversations SET proofs_dirty=1 WHERE is_group=0")
         self._set()
 
-    def _set(self, **changes):
-        super()._set(**changes)
+    def _checkpoint(self):
         try:
             with self.store.lock, self.store.db:
                 self.store._meta("selfAnalysisRun", self.view())
@@ -260,8 +249,6 @@ class AnalysisRun(Job):
         return result
 
     def _check_scope(self, force=False):
-        # Local per-message checks must remain cheap on large histories. Every
-        # stage boundary also performs an unconditional account/source check.
         current = time.monotonic()
         if force or current - self.scope_checked_at >= 1:
             scope = retry_unavailable(lambda: self.plugin.core.scope())
@@ -270,10 +257,6 @@ class AnalysisRun(Job):
             self.scope_checked_at = current
 
     def _guard(self, context):
-        # One status call carries the account-wide source fingerprint. Checking
-        # every chat's epoch here cost one Core round trip per chat (3479 calls,
-        # 20+ minutes on a large account) after each stage; a rebuilt chat is
-        # found by the next sync instead.
         self._check_scope(force=True)
         context.check()
         for row in self.corpus.rows("SELECT user,epoch FROM profile_corpus_conversations WHERE state='done' AND external=0 "
@@ -374,6 +357,7 @@ class AnalysisRun(Job):
     def work(self, context):
         from self_evidence import EvidenceStore, SharedEvidence
         from self_evidence_summaries import ProfileSummary, TagSummary, PersonaSummary, ValuesSummary
+        from self_attachment import AttachmentAnswers
         from self_periods import PeriodAnswers
         from self_timeline import TimelineExtract, TimelineOrganize
         from self_worldview import WorldviewAnswers
@@ -394,8 +378,6 @@ class AnalysisRun(Job):
         def library(stage):
             result = ReplyLibrary(self.store, self.corpus, self.account).work(stage, lambda done, total: stage.progress(
                 done=done, total=total, unit="个聊天", label="整理历史回复"))
-            # A per-output resume may arrive while its previous vector request is
-            # still unwinding. Wait for it rather than losing the new start.
             while self.embedding.thread and self.embedding.thread.is_alive() and self.embedding.cancel.is_set():
                 stage.check()
                 self.embedding.thread.join(.05)
@@ -424,8 +406,7 @@ class AnalysisRun(Job):
             context.check()
             if eligible("library"):
                 self._execute(context, "library", library)
-            # 两条时期时间线只读本人发言，不依赖共同证据，所以排在耗时更长的共同提取之前。
-            for key, answers in (("periods", PeriodAnswers), ("worldview", WorldviewAnswers)):
+            for key, answers in (("periods", PeriodAnswers), ("attachment", AttachmentAnswers), ("worldview", WorldviewAnswers)):
                 if eligible(key):
                     self._execute(context, key, lambda stage, key=key, answers=answers: self._child(stage, key, answers(
                         self.plugin, self.store, self.account, self.corpus, self.depth, self.months)))
@@ -452,7 +433,6 @@ class AnalysisRun(Job):
                                                         evidence, self.depth),
                     }
                     self._execute(context, key, lambda stage, key=key: self._child(stage, key, factories[key]()))
-            # 人生事件提取耗时较长，先交付性格、三观及详细依据；仅选时间线仍可独立运行。
             if "timeline" in self.outputs and eligible("timeline-extract"):
                 profile = self.profile if isinstance(self.profile, dict) else {}
                 self._execute(context, "timeline-extract", lambda stage: self._child(
@@ -480,15 +460,14 @@ class AnalysisRun(Job):
             while True:
                 self.work(context)
                 context.check()
-                # A resume racing the end of the scheduler either becomes work
-                # in this task or observes the terminal state and starts a new
-                # task. Never acknowledge it and then discard a pending output.
                 with self.control_lock:
                     if self._has_work():
                         continue
                     partial = any(step["state"] == "error" for step in self.steps) or bool(self.corpus.counts()["gaps"])
-                    self._set(state="paused" if self.paused_outputs else "partial" if partial else "done",
-                              finishedAt=now_ms(), coverage=self._coverage())
+                    final = "paused" if self.paused_outputs else "partial" if partial else "done"
+                    if final == "done":
+                        mark_completed(self.store)
+                    self._set(state=final, finishedAt=now_ms(), coverage=self._coverage())
                     return "partial" if partial or self.paused_outputs else "done"
         except Cancelled:
             if "library" in self.outputs:

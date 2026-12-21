@@ -148,6 +148,13 @@ test("saved theme and zoom apply to another window while invalid storage values 
     { key: "real-ui-settings-1", newValue: '{"theme":"invalid","zoom":"99"}' },
   ]) listeners.storage(event);
   assert.deepEqual(settingsState.settings, { theme: "light", zoom: "1.25" });
+  listeners.storage({ key: "real-ui-settings-1", newValue: '{"theme":"dark","followSystem":true}' });
+  assert.equal(byId("selectThemeMode").value, "system");
+  assert.equal(document.body.classList.contains("theme-light"), false);
+  listeners.storage({ key: "real-ui-settings-1", newValue: '{"theme":"light","followSystem":true}' });
+  assert.equal(byId("selectThemeMode").value, "system");
+  assert.equal(document.body.classList.contains("theme-light"), true);
+  assert.deepEqual(themes.slice(-2), ["dark", "light"]);
   assert.equal(document.documentElement.style.zoom, "1.25");
 });
 

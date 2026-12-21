@@ -40,6 +40,7 @@ async function shell(argv) {
     "./friend-windows.cjs": { createFriendWindows: () => disposable },
     "./settings-window.cjs": { createSettingsWindow: () => settings },
     "./self-analysis-window.cjs": { createSelfAnalysisWindow: () => disposable },
+    "./image-transfer.cjs": { createImageTransfer: () => ({ drag: async () => false, release() {} }) },
     "./image-preview.cjs": { createImagePreviews: () => disposable },
     "./model-traces-window.cjs": { createModelTracesWindow: () => disposable },
     "./plugin-windows.cjs": { createPluginWindows: () => disposable },

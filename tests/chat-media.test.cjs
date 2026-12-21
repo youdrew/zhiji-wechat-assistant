@@ -7,6 +7,7 @@ const vm = require("node:vm");
 
 const source = readFileSync(path.join(__dirname, "../chatui/media.js"), "utf8");
 function harness(options = {}) {
+  const windowListeners = new Map();
   const made = [], requests = [], observers = [], popups = [], openCalls = [];
   class Element {
     constructor(tag) {
@@ -45,7 +46,9 @@ function harness(options = {}) {
   body.append(container);
   const state = { account: "synthetic-account", user: "synthetic-friend", generation: 1 };
   const context = vm.createContext({
-    window: { desktopHost: options.desktopHost, open: (...args) => {
+    window: { desktopHost: options.desktopHost,
+      addEventListener(name, callback) { if (!windowListeners.has(name)) windowListeners.set(name, []); windowListeners.get(name).push(callback); },
+      open: (...args) => {
       openCalls.push(args);
       if (options.blockPopup) return null;
       const popup = { closed: false, focusCount: 0, closeCount: 0,
@@ -65,7 +68,8 @@ function harness(options = {}) {
     return result;
   }
   return { render, state, made, requests, body, container, popups, openCalls, reset: context.window.ChatMedia.reset,
-    mutate: () => observers.forEach(callback => callback()) };
+    mutate: () => observers.forEach(callback => callback()),
+    windowEmit: name => (windowListeners.get(name) || []).forEach(callback => callback({})) };
 }
 
 test("image click opens a scoped independent viewer without original requests or modal in chat", () => {
@@ -367,4 +371,38 @@ test("unrecognized media leaves the existing text renderer responsible", () => {
   const h = harness();
   assert.equal(h.render({ kind: "link", url: "https://untrusted.invalid" }), null);
   assert.equal(h.requests.length, 0);
+});
+
+test("dragging an image or sticker asks the host for its original file; releasing first abandons it", () => {
+  const drags = [], releases = [];
+  const h = harness({ desktopHost: { startImageDrag: scope => drags.push(scope), releaseImageDrag: () => releases.push(true) } });
+  const image = h.render({ kind: "image" }), sticker = h.render({ kind: "sticker" }, "b".repeat(64));
+  assert.equal(image.draggable, true);
+  assert.equal(image.querySelector("img").draggable, false);
+  let prevented = false;
+  for (const callback of image.listeners.get("dragstart")) callback({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, "the page's own drag never starts");
+  sticker.emit("dragstart");
+  assert.deepEqual(JSON.parse(JSON.stringify(drags)), [
+    { account: h.state.account, user: h.state.user, id: "a".repeat(64) },
+    { account: h.state.account, user: h.state.user, id: "b".repeat(64) }]);
+  h.windowEmit("pointerup"); h.windowEmit("pointerup");
+  assert.equal(releases.length, 1, "only a started drag is released");
+  assert.equal(h.render({ kind: "video" }).draggable, undefined);
+});
+
+test("stale, unavailable or host-less images never start a drag", () => {
+  const drags = [];
+  const h = harness({ desktopHost: { startImageDrag: scope => drags.push(scope) } });
+  const stale = h.render({ kind: "image" });
+  h.state.generation = 2;
+  stale.emit("dragstart");
+  h.state.generation = 1;
+  const missing = h.render({ kind: "image" });
+  missing.querySelector("img").emit("error");
+  missing.emit("dragstart");
+  assert.equal(drags.length, 0);
+  const browser = harness();
+  browser.render({ kind: "image" }).emit("dragstart");
+  browser.windowEmit("pointerup");
 });

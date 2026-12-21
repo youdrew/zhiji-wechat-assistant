@@ -1,7 +1,6 @@
 """Large-candidate SQL equivalence and bounded fresh verification, synthetic only.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import random
 import tempfile
@@ -117,9 +116,31 @@ class VerificationBatchTests(unittest.TestCase):
         self.assertTrue(request["fresh"])
         self.assertLess(len(request["items"]), original_count)
         self.assertEqual(len(request["items"]), len({item["id"] for item in request["items"]}))
-        # Fresh evidence is never reused across calls, even on this Retrieval.
         self.assertEqual(self.retrieval._verify_many(self.rows), [True] * 4)
         self.assertEqual(len(self.core.verifies), 2)
+
+    def test_automatic_round_defers_source_reads_to_one_final_check_that_drops_only_bad_samples(self):
+        rows = self.combined_rows()
+        retrieval = Retrieval(self.core, self.store, self.account, defer_verification=True)
+        original_status = self.core.history_status
+
+        def status_many(account, users):
+            return {"results": [{"user": user, **original_status(account, user)} for user in reversed(users)]}
+
+        with (patch.object(self.core, "history_status_many", side_effect=status_many, create=True) as status,
+              patch.object(self.core, "history_status", side_effect=AssertionError("unused per-chat metadata")),
+              patch.object(self.core, "history_verify_many", side_effect=self.combined_response, create=True) as verify):
+            self.assertEqual(retrieval._verify_many(rows), [True] * 4)
+            self.store.exclude(rows[0]["id"], True)
+            self.assertEqual(retrieval._verify_many(rows), [False, True, True, True])
+            self.assertEqual((status.call_count, verify.call_count), (0, 0))
+            refs = [{"id": row["id"], "hash": digest(row)} for row in rows]
+            self.assertEqual(retrieval.verified(refs), refs[1:])
+            self.assertEqual((status.call_count, verify.call_count), (2, 1))
+            self.assertEqual(retrieval.verified([{**refs[1], "hash": "stale"}, refs[2]]), [refs[2]])
+            self.core.source = "changed-source"
+            self.assertEqual(retrieval.verified(refs[1:]), [])
+            self.assertEqual(len(self.store.rows("SELECT id FROM samples")), 16)
 
     def test_response_order_is_mapped_by_id_and_malformed_mappings_fail_closed(self):
         post = self.core.post
@@ -160,7 +181,6 @@ class VerificationBatchTests(unittest.TestCase):
         self.assertEqual(self.store.rows("SELECT id FROM samples"), [])
 
     def test_moved_source_identity_rejects_rows_but_keeps_the_library(self):
-        # 换一个 TEMP 启动客户端，整个账号的来源标识都会变，聊天内容却没变。
         status = self.core.history_status
         for good_calls in (0, 1):
             calls = iter(range(99))

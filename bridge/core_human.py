@@ -158,7 +158,7 @@ class HumanService:
                     raise CandidateConflict()
             blocked = {row[0] for row in connection.execute(
                 "SELECT norm FROM memory_exclusions WHERE user=? UNION SELECT norm FROM memories "
-                "WHERE user=? AND status IN ('pending','confirmed')", (user, user))}
+                "WHERE user=? AND status IN ('pending','confirmed','superseded')", (user, user))}
             stamp, inserted, skipped = now_ms(), [], 0
             for item in cleaned:
                 norm = normalize_text(item["text"])

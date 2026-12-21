@@ -49,8 +49,28 @@ class Corpus:
         return copy.deepcopy([row for row in self.messages if row["rowid"] > after_id][:limit])
 
     def change(self, rows):
+        """Replace the corpus, recording which chats changed like ``ProfileCorpus`` does."""
+        old, new = {row["id"]: row for row in self.messages}, {row["id"]: row for row in rows}
+        users = {row["user"] for row in self.messages + rows if old.get(row["id"]) != new.get(row["id"])}
         self.messages = rows
         self.metadata["revision"] += 1
+        self.tracked = {**getattr(self, "tracked", {}), self.metadata["revision"]: users}
+
+    def changed_since(self, revision):
+        """None when a revision was bumped by hand, so its changes are not known chat by chat."""
+        tracked = getattr(self, "tracked", {})
+        if type(revision) is not int or any(number not in tracked
+                                            for number in range(revision + 1, self.metadata["revision"] + 1)):
+            return None
+        return set().union(*(tracked[number] for number in range(revision + 1, self.metadata["revision"] + 1)))
+
+    def message_users(self, after_id=0, limit=1000):
+        return [{"rowid": row["rowid"], "id": row["id"], "user": row["user"]}
+                for row in self.messages if row["rowid"] > after_id][:limit]
+
+    def messages_by_rowid(self, rowids):
+        wanted = set(rowids)
+        return copy.deepcopy([row for row in self.messages if row["rowid"] in wanted])
 
 
 class NoHistory:

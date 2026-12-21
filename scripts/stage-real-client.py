@@ -37,7 +37,7 @@ SCRIPTS = (
     # Modified by Know Your Friends, 2026-10-27: the MCP stdio adapter for local AI clients.
     "mcp-stdio-adapter.py",
     "model-traces-host.cjs", "model-traces-window.cjs", "model-traces-preload.cjs",
-    "image-preview.cjs", "chat-link-host.cjs",
+    "image-preview.cjs", "image-transfer.cjs", "image-viewer-preload.cjs", "chat-link-host.cjs",
     # Modified by Know Your Friends, 2026-10-10: independent 知己分析 windows.
     "friend-windows.cjs", "friend-preload.cjs",
     # Modified by Know Your Friends, 2026-11-04: independent chat windows (one conversation per window).
@@ -101,12 +101,12 @@ NATIVE_READER = (
 )
 PUBLIC_FILES = (
     "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "chatui/index.html",
-    "assets/showcase/chat-2.2.png", "assets/showcase/timeline-2.2.png",
-    "assets/showcase/self-2.2.png", "assets/showcase/extensions-2.2.png",
+    "assets/showcase/chat-2.4.png", "assets/showcase/timeline-2.4.png",
+    "assets/showcase/self-2.4.png", "assets/showcase/extensions-2.4.png",
     "licenses/Microsoft-Visual-Cpp-Runtime-2015-2022.rtf",
     "licenses/Microsoft-Visual-Cpp-Runtime-NOTICE.md",
     "licenses/Laya-Apache-2.0.txt", "licenses/Laya-NOTICE.txt",
-    "chatui/app.js", "chatui/message-links.js", "chatui/conversation-menu.js", "chatui/message-menu.js", "chatui/session-resize.js", "chatui/composer-resize.js", "chatui/view-state.js", "chatui/style.css", "chatui/kaomoji.js",
+    "chatui/app.js", "chatui/message-links.js", "chatui/conversation-menu.js", "chatui/conversation-groups.js", "chatui/conversation-groups.css", "chatui/message-menu.js", "chatui/session-resize.js", "chatui/composer-resize.js", "chatui/view-state.js", "chatui/style.css", "chatui/kaomoji.js",
     "chatui/composer-drafts.js", "chatui/chat-composer.js",
     "chatui/assets/app-icon.png",
     "chatui/assets/app-icon.ico",

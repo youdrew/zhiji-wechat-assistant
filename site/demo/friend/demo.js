@@ -239,9 +239,27 @@
     return { saved: true };
   }
 
+  const timelineEvents = [
+    ["museum", "一起看摄影展，时间待定", "一起做的事", true],
+    ["market", "聊到周日的手作市集", "见面聚会"],
+    ["garden", "在植物展逛温室", "一起出行"],
+    ["quiet", "约好去河边散步", "一起出行", true],
+    ["camera", "分享胶片摄影的练习", "一起做的事"],
+    ["picnic", "在公园野餐，约好下次带水果", "见面聚会"],
+    ["birthday", "聊起生日怎么过", "礼物纪念"],
+    ["film", "交流看纪录片的感受", "一起做的事"],
+    ["books", "聊起周末逛书店", "一起做的事"],
+  ].map(([id, title, category, planned]) => {
+    const story = messageContext(id + "-1").messages;
+    const startMs = story[0].timeMs;
+    return { id, title, category, startMs, endMs: startMs, whenText: new Date(startMs).toLocaleDateString("zh-CN"),
+      precision: "day", track: "我们", status: planned ? "planned" : "occurred", level: "confirmed",
+      importance: ["garden", "picnic"].includes(id) ? "important" : "general", evidenceCount: story.length };
+  });
+
   const tabs = [...document.querySelectorAll("[data-tab]")];
   const modules = {
-    overview: window.FriendOverview, memories: window.FriendMemory, persona: window.FriendPersona,
+    overview: window.FriendOverview, timeline: window.FriendTimeline, memories: window.FriendMemory, persona: window.FriendPersona,
     values: window.FriendValues, chat: window.FriendChat, trend: window.FriendTrend,
   };
   const main = document.querySelector("main");
@@ -269,9 +287,14 @@
 
   const settings = { unit: "month", metric: "overview", log: false, zoom: {} };
   window.kyfHost = Object.freeze({
-    context: () => ({ name: "林沐", restricted: false, theme: "light" }),
+    context: () => ({ name: "林沐", restricted: selected === "timeline", theme: "light" }),
     async rpc(method, params) {
       switch (method) {
+        case "page.timeline": return { events: timelineEvents, periods: [], tracks: [], version: 1 };
+        case "page.timelineEvidence": {
+          const story = messageContext(params.id + "-1").messages;
+          return { total: story.length, items: story.map(item => ({ ...item, side: item.speaker === "我" ? "self" : "friend", time: item.timeMs, phrase: item.text })) };
+        }
         case "page.overview": return overview;
         case "page.persona": return analysis.persona;
         case "page.personaEvidence": return analysis.personaEvidence(params.ids);

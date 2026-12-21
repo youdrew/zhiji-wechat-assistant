@@ -164,3 +164,9 @@ button { cursor: pointer; }
 .composer-tools #analysis-toggle[aria-checked="true"] {color:var(--color-green);border-color:#8fb997;background:#f0f6ef}
 .suggestion-tabs{display:flex;gap:6px;margin:8px 0}.suggestion-tab{padding:3px 9px;border:1px solid var(--border-color);border-radius:4px;background:transparent;font-size:12px}.suggestion-tab[aria-pressed="true"]{color:var(--color-green);border-color:#8fb997;background:#f0f6ef}
 .message-analysis-candidate-text{white-space:pre-wrap}
+
+.demo-groups { display: flex; gap: 4px; padding: 0 8px 10px; flex-shrink: 0; align-items: center; }
+.demo-groups button { color: #47534c; background: transparent; border: 0; border-radius: 5px; font: inherit; font-size: 12px; padding: 4px 7px; white-space: nowrap; cursor: pointer; }
+.demo-groups button[aria-pressed="true"] { background: #d9f3e5; color: #006542; }
+.session[hidden] { display: none; }
+@media (max-width: 780px) { .demo-groups { display: none; } }

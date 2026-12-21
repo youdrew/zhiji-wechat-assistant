@@ -11,7 +11,8 @@ const CLIENT = "http://127.0.0.1:34567/";
 const A = { account: "synthetic-account", user: "wxid_a", name: "联系人甲", theme: "light" };
 const B = { ...A, user: "group@chatroom", name: "合成群聊" };
 
-function harness({ withChat = false } = {}) {
+function harness(options = {}) {
+  const { withChat = false } = options;
   const made = [], handlers = new Map(), images = [];
   class Window extends EventEmitter {
     constructor(options) {
@@ -45,7 +46,9 @@ function harness({ withChat = false } = {}) {
     (event.sender !== main.webContents || event.senderFrame.url === CLIENT);
   const manager = createHistoryWindows({ BrowserWindow: Window, mainWindow: main, clientUrl: CLIENT,
     ...(chat ? { openerWindow: event => owners.find(win => win.webContents === event.sender) ?? null } : {}),
-    trustedMainFrame, ipcMain: { handle: (name, callback) => handlers.set(name, callback), removeHandler: name => handlers.delete(name) },
+    trustedMainFrame, ipcMain: { handle: (name, callback) => handlers.set(name, callback), removeHandler: name => handlers.delete(name),
+      on: (name, callback) => handlers.set(name, callback), removeListener: name => handlers.delete(name) },
+    ...(options.imageTransfer ? { imageTransfer: options.imageTransfer } : {}),
     openImagePreview: scope => { images.push(scope); return true; }, screen: {
       getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1040 } }),
     } });
@@ -183,7 +186,7 @@ test("main preload opens history only on an active main-frame gesture", async ()
 
 test("history preload exposes only minimal scoped navigation and image actions", async () => {
   const h = loadPreload("../scripts/history-preload.cjs");
-  assert.deepEqual(Object.keys(h.hosts.desktopHost), ["openImagePreview"]);
+  assert.deepEqual(Object.keys(h.hosts.desktopHost), ["openImagePreview", "startImageDrag", "releaseImageDrag"]);
   assert.deepEqual(Object.keys(h.hosts.historyHost), ["getContext", "close", "locate", "onHostEvent"]);
   assert.equal(Object.isFrozen(h.hosts.desktopHost), true);
   const target = { ...A, messageId: "synthetic-message", cursor: "synthetic-cursor" };
@@ -250,4 +253,19 @@ test("a chat window opens history; locate returns to it while it is open, then t
   // Reopening from the main window makes it the opener again.
   assert.equal(h.handlers.get("history:open")(h.event(h.main), A, true), true);
   assert.equal(h.made.length, 3);
+});
+
+test("history drags only images of its own conversation, through the shared transfer", () => {
+  const dragged = [], released = [];
+  const h = harness({ imageTransfer: { drag: async (contents, scope) => { dragged.push([contents, scope]); return true; },
+    release: contents => released.push(contents) } });
+  h.manager.open(A);
+  const win = h.made[1], trusted = h.event(win), scope = { account: A.account, user: A.user, id: "a".repeat(64) };
+  h.handlers.get("history:image-drag")(trusted, scope);
+  h.handlers.get("history:image-drag")(trusted, { ...scope, user: B.user });
+  h.handlers.get("history:image-drag")(h.event(h.main), scope);
+  h.handlers.get("history:image-drag")(trusted, { ...scope, id: "../secret" });
+  assert.deepEqual(dragged, [[win.webContents, scope]]);
+  h.handlers.get("history:image-drag-release")(trusted);
+  assert.deepEqual(released, [win.webContents]);
 });

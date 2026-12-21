@@ -1,17 +1,6 @@
 """性格分析 / 三观分析 rules: segment evidence, synthesis over the whole history, and its audit.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-
-Modified 2026-10-27: the catalog extends to the thirteen new dimensions and two type
-dimensions (humour styles, conflict handling) from ``kyf_plugin.persona``'s extension.
-Type dimensions carry a fixed value vocabulary instead of two ends; a dominant type is
-claimed locally in ``validate_synthesis`` only from at least three same-type items that
-span different dates. Evidence comes from a scan of the whole readable history: every
-segment's structured evidence is kept in an index, and the synthesis reads every item
-(condensed in stages when it does not fit), never a sample. Chart positions are counted
-from evidence leans, not asked from the model. Explicit self-reports are kept apart,
-and the user's own corrections are never an input.
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 from __future__ import annotations
 
 import hashlib
@@ -27,10 +16,8 @@ from friend_chat import readable_text
 from friend_extract import message_role, parse_json, _line
 from analysis_store import content_hash
 
-# v4 joins the extended catalog (v3x) with the five 生活观念 topics (v3); neither older
-# scan has evidence for the other's dims, so every friend rebuilds once.
-PERSONA_VERSION = "friend-persona-v4"
-DIMENSIONS = catalog.DIMENSIONS + catalog.EXTENDED_DIMENSIONS
+PERSONA_VERSION = "friend-persona-v5"
+DIMENSIONS = catalog.DIMENSIONS + catalog.EXTENDED_DIMENSIONS + catalog.FACET_DIMENSIONS
 POLES = {key: (low, high) for key, _label, low, high, _cue in DIMENSIONS}
 TYPE_DIMENSIONS = catalog.TYPE_DIMENSIONS
 TYPES = catalog.TYPES
@@ -50,11 +37,20 @@ GROUPS = {
     "moral": ("moral_care", "moral_fair", "moral_loyal", "moral_auth", "moral_sanct", "moral_liberty", "moral_scope"),
     "humor": ("humor",),
     "conflict": ("conflict",),
+    "emotion": ("er_reappraise", "er_suppress"),
+    "needs": ("need_auto_sat", "need_auto_frus", "need_comp_sat", "need_comp_frus", "need_rel_sat", "need_rel_frus"),
+    "responsiveness": ("ppr_understand", "ppr_validate", "ppr_care", "cap_ac"),
+    "attribution": ("attrib_internal", "attrib_stable", "attrib_global"),
+    "narrative": ("narr_agency", "narr_communion", "narr_redemption", "narr_contamination"),
+    "interpersonal": ("ipc_agency", "ipc_communion"),
+    "facets": catalog.FACET_KEYS,
     "life": VALUE_DIMS,
 }
 FAMILY_LABELS = {"personality": "性格与依恋", "mind": "认知与动机", "time": "时间观", "expression": "表达与思维",
                  "politics": "政治光谱", "values": "价值观", "moral": "道德基础", "humor": "幽默风格",
-                 "conflict": "冲突处理", "life": "生活观念"}
+                 "conflict": "冲突处理", "emotion": "情绪调节", "needs": "基本心理需要",
+                 "responsiveness": "关系回应", "attribution": "归因方式", "narrative": "叙事身份",
+                 "interpersonal": "人际互动", "facets": "大五细分", "life": "生活观念"}
 GROUP_OF = {dim: family for family, dims in GROUPS.items() for dim in dims}
 LABELS = {**catalog.LABELS, **{key: label for key, label, *_rest in DIMENSIONS},
           **{key: label for key, label, _cue in VALUE_DIMENSIONS},
@@ -121,11 +117,6 @@ _EVIDENCE_TAIL = (
     '只输出 JSON：{"evidence":[%s]}'
 )
 
-# Every cue would push one system prompt past 2K characters, so the evidence scan runs
-# in family channels over the same segments: each channel extracts only its dims, and
-# every evidence id carries the channel prefix so the same wording in two channels can
-# never share a hash. Slider channels answer short; out_tokens is the per-segment
-# output estimate the cost guardrail scales with.
 Channel = namedtuple("Channel", "key label dims type_keys self_dims value_dims out_tokens system")
 
 
@@ -137,12 +128,13 @@ def _channel(key, label, dims, type_keys, self_dims, out_tokens, example, value_
 
 
 CHANNELS = (
-    _channel("p", "性格与依恋", GROUPS["personality"], (), ("self_mbti", "self_attachment"), 500,
+    _channel("p", "性格与依恋", GROUPS["personality"] + GROUPS["facets"], (), ("self_mbti", "self_attachment"), 500,
              '{"dim":"big5_e","lean":"高","note":"…","msgs":[3],"value":null}'),
-    # The five 生活观念 topics ride the 三观 channel; their self-reports quote whole messages.
     _channel("v", "三观与道德", GROUPS["politics"] + GROUPS["values"] + GROUPS["moral"], (), ("self_politics",), 1000,
              '{"dim":"moral_care","lean":"重视","note":"…","msgs":[3],"value":null}', VALUE_DIMS),
-    _channel("m", "认知与表达", GROUPS["mind"] + GROUPS["time"] + GROUPS["expression"], ("humor", "conflict"), (), 700,
+    _channel("m", "认知与表达", GROUPS["mind"] + GROUPS["time"] + GROUPS["expression"] + GROUPS["emotion"] +
+             GROUPS["needs"] + GROUPS["responsiveness"] + GROUPS["attribution"] + GROUPS["narrative"] +
+             GROUPS["interpersonal"], ("humor", "conflict"), (), 700,
              '{"dim":"humor","lean":null,"value":"自强型","note":"…","msgs":[3]}'),
 )
 EVIDENCE_SYSTEMS = tuple(channel.system for channel in CHANNELS)
@@ -150,7 +142,7 @@ if sorted(dim for channel in CHANNELS
           for dim in channel.dims + channel.type_keys + channel.self_dims + channel.value_dims) != \
         sorted(EVIDENCE_DIMS):
     raise ValueError("evidence channels do not cover the catalog exactly")
-EVIDENCE_SYSTEM = CHANNELS[0].system  # budget sizing uses the longest channel system
+EVIDENCE_SYSTEM = CHANNELS[0].system
 for _channel_obj in CHANNELS[1:]:
     if len(_channel_obj.system) > len(EVIDENCE_SYSTEM):
         EVIDENCE_SYSTEM = _channel_obj.system
@@ -177,7 +169,6 @@ def _friend_rows(cited):
 
 
 def evidence_id(dim, msg_ids, note, channel="", lean=None):
-    # The lean is hashed so one quote can stand as both a values self-report and support.
     payload = json.dumps([PERSONA_VERSION, channel, dim, lean, sorted(msg_ids), note], ensure_ascii=False)
     return "pe_" + (channel + "_" if channel else "") + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
 
@@ -202,7 +193,6 @@ def validate_evidence(items, rows, channel=""):
             continue
         lean = value = None
         if dim in TYPES:
-            # A type dimension names one behaviour type instead of leaning to an end.
             value = item.get("value")
             if value not in TYPES[dim]:
                 continue
@@ -224,7 +214,6 @@ def validate_evidence(items, rows, channel=""):
                     not 3 <= len(source_text) <= 400 or not re.match(r"^(?:我|我们)", source_text) or
                     _NOT_VALUE_SELF_REPORT.search(source_text) or _REPORTED_VALUE.search(source_text)):
                 continue
-            # Keep the full message: a model-provided substring may omit a later negation or change of mind.
             value = source_text
         if dim == "self_mbti":
             value = str(item.get("value") or "").upper()[:4]
@@ -299,11 +288,7 @@ def lean_counts(items):
 
 
 def yearly_counts(items):
-    """Per-year end counts for slider dimensions and per-year type counts for type ones.
-
-    The page draws the year breakdowns (the moral six-by-year grid, the time-perspective
-    rows) straight from this, without re-reading the evidence.
-    """
+    """Per-year end counts for slider dimensions and per-year type counts for type ones."""
     counts = {}
     for item in items:
         year = _ms_month(item["first_ms"])[:4] if item.get("first_ms") else "时间未知"
@@ -317,12 +302,7 @@ def yearly_counts(items):
 
 
 def dominant_type(items):
-    """The dominant type of a type dimension, or ``None``.
-
-    The rule is local, never the model's: at least three same-type items that span at
-    least two different dates, with no tie for the top count. Fewer or same-day items
-    only ever produce a distribution.
-    """
+    """The dominant type of a type dimension, or ``None``."""
     counts, days = {}, {}
     for item in items:
         value = item.get("value")
@@ -363,7 +343,6 @@ def positions(evidence):
     return result
 
 
-# -- synthesis -------------------------------------------------------------------------------------
 SYNTH_SYSTEM = (
     "你在为用户综合判断一位朋友的性格与三观。输入是从全部可读聊天历史中分段整理出的证据（e1、e2…），"
     "可能还有对较早证据的阶段小结（c1、c2…，附代表证据编号），以及每个维度按年份统计的两端次数。\n"
@@ -434,13 +413,7 @@ def block_for(dim, lines, items):
 
 
 def plan_groups(evidence, budget_chars):
-    """Group dimensions into synthesis calls, family by family; a dimension that alone
-    exceeds the budget is condensed first.
-
-    Dimensions walk in family order, so a call covers whole families and the page can
-    show progress per family. Returns ``(groups, oversized)``: groups of dims that fit,
-    and dims that need condensing.
-    """
+    """Group dimensions into synthesis calls, family by family; a dimension that alone"""
     sizes = {}
     for dim in SYNTH_DIMS:
         items = [item for item in evidence if item["dim"] == dim]
@@ -537,8 +510,6 @@ def validate_synthesis(payload, dims, label_map, by_id):
             continue
         dominant = dominant_type([one for one in by_id.values() if one["dim"] == dim]) if dim in TYPES else None
         if dim in TYPES and dominant is None:
-            # The dominant type is decided locally, never by the model: without the rule the
-            # dimension only shows its distribution.
             result[dim] = unknown(dim)
             continue
         times = [by_id[identifier]["first_ms"] for identifier in support if by_id[identifier]["first_ms"]]
@@ -552,13 +523,7 @@ def validate_synthesis(payload, dims, label_map, by_id):
 
 
 def drift(previous_dims, dimensions):
-    """防漂移: keep the previous conclusion beside a new one; a conflict lowers confidence a notch.
-
-    A dimension whose position moved by 0.3 or more, or whose label changed against the
-    last published result, carries the old conclusion in ``previous``; position moves are
-    returned as drift entries so the page can show the move instead of silently
-    overwriting. Mutates ``dimensions`` in place and returns the moved ids.
-    """
+    """防漂移: keep the previous conclusion beside a new one; a conflict lowers confidence a notch."""
     old = {item["id"]: item for item in previous_dims or [] if isinstance(item, dict)}
     moved = []
     for item in dimensions:

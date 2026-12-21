@@ -289,14 +289,20 @@
       "对方停顿 5 分钟以上再追问也不重新计时。距对方上一条消息 8 小时以上算新的开聊，不算回复。" +
       "平均值反映让对方等了多久，中位数反映边聊边回的节奏；一个周期内至少 3 次才显示。" +
       "图表纵轴默认按实际时长，可在图表下方开启对数刻度，便于同时看清几秒和几小时。慢回复不代表疏远。");
-    add("操作", "点击柱子查看该周期；按住拖动框选一段时间，拖到边缘会自动滚动，Shift+点击或 Shift+方向键扩展范围；" +
-      "滚轮缩放，Shift+滚轮、触控板或底部滚动条左右移动，方向键逐个切换。");
     add("时区", `${data.timezone}（UTC${data.utcOffsetMinutes >= 0 ? "+" : "-"}${Math.abs(data.utcOffsetMinutes / 60)}）`);
     add("可读历史", data.history.firstMessageMs ?
       `自 ${A.formatDate(data.history.firstMessageMs)} 起，已读取 ${data.history.readCount} 条` : "暂无可读消息");
     const excluded = data.coverage.unknownDirection + data.coverage.untimed + data.coverage.future;
     add("未计入", `${excluded} 条方向或时间无法确认；${data.coverage.ambiguousSameTime} 组同一秒双方消息不计回复`);
     node.append(list);
+    return node;
+  }
+  function operationDetails() {
+    const node = A.el("details", "fa-details fa-trend-help");
+    node.open = false;
+    node.append(A.el("summary", "", "图表操作帮助"), A.el("p", "fa-note",
+      "点击柱子查看该周期；按住拖动框选一段时间，拖到边缘会自动滚动，Shift+点击或 Shift+方向键扩展范围；" +
+      "滚轮缩放，Shift+滚轮、触控板或底部滚动条左右移动，方向键逐个切换。"));
     return node;
   }
   // selection: "latest" (newest period with messages), "keep" (same indexes) or {startMs, endMs}.
@@ -323,7 +329,7 @@
     root.replaceChildren(bar, T.nodes.head, T.nodes.stats);
     if (data.insufficient.length) root.append(A.el("p", "fa-note", "数据不足：" + data.insufficient.join("；")));
     T.chart = createChart();
-    root.append(T.chart.element, legend(kind), details(data));
+    root.append(T.chart.element, legend(kind), details(data), operationDetails());
     renderSelection();
     T.chart.draw();
   }

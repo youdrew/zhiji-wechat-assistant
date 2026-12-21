@@ -1,11 +1,11 @@
 """聊天试用 reply jobs, synthetic data and a fake model only.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,15 +17,26 @@ from kyf_plugin import CoreError, ModelError
 from self_contracts import SelfError
 from self_persona import PersonaStore
 from self_retrieval import Retrieval
+from self_reply_simulation import PRIVATE_DIALOGUE, contact_memories
+from self_profile_corpus import _plain as profile_message
+from self_samples import _plain as reply_sample_message
 from self_service import Service
-from self_trial import (MAX_MESSAGES, MAX_TURNS, MESSAGE_CHARS, NO_SAMPLE_COUNTS, TURN_CHARS, bubble_count, conversation,
-                        fit, focus, parse, parse_route, query)
+import self_trial
+from self_trial import (AutoReply, MAX_MESSAGES, MAX_TURNS, MESSAGE_CHARS, TURN_CHARS, auto_conversation,
+                        conversation, count_habit, fit, fit_plan, focus, friend_counts, parse, parse_route, query,
+                        with_round)
 from self_values import ValuesStore
 from self_timeline_store import TimelineStore
+from kyf_plugin.reply_rules import ROUND_RULES
 from test_draft import Models, Plugin
 from test_self_analysis import BASE, Core, dialogue
 
 REPLY = json.dumps({"messages": ["好呀", "周六中午行不"]}, ensure_ascii=False)
+
+
+def rounded(turns):
+    """聊天试用 and 回复调研 mark the friend's trailing messages as the round."""
+    return with_round([dict(turn) for turn in turns])
 
 
 class TrialTests(unittest.TestCase):
@@ -36,8 +47,7 @@ class TrialTests(unittest.TestCase):
         self.plugin = Plugin(core=self.core, data_dir=Path(self.temp.name), models=self.models, tasks=[], threads=[])
         self.service = Service(self.plugin)
         self.account = self.core.account
-        # 条数抽样有专门的用例；其余用例固定两条，和假模型的 REPLY 一致。
-        count = mock.patch("self_trial.bubble_count", return_value=2)
+        count = mock.patch("self_trial.count_habit", return_value={"typical": 2, "source": "samples", "line": None})
         self.count = count.start()
         self.addCleanup(count.stop)
 
@@ -72,7 +82,7 @@ class TrialTests(unittest.TestCase):
         self.assertNotIn("thinking", request["options"], "the reply keeps the model's own reasoning")
         self.assertEqual(request["options"]["maxOutputTokens"], 8192)
         prompt = request["prompt"]
-        self.assertEqual(prompt["conversation"], turns)
+        self.assertEqual(prompt["conversation"], rounded(turns))
         self.assertEqual(prompt["profile"], {"background": "不应进入风格上下文的背景", "style": "自然简短"})
         self.assertTrue(prompt["examples"], "retrieved own replies are passed as examples")
         self.assertTrue(all(set(row) == {"time", "context", "reply"} for row in prompt["examples"]))
@@ -86,14 +96,14 @@ class TrialTests(unittest.TestCase):
     def test_the_code_sets_the_bubble_count_and_the_model_cannot_exceed_it(self):
         self.build()
         self.models.replies = [json.dumps({"messages": ["哈哈哈", "这题太难了", "你先说"]}, ensure_ascii=False)]
-        self.count.return_value = 1
+        self.count.return_value = {"typical": 1, "source": "samples", "line": "本人在相近情境的 3 次历史回复里一次发：1 条 100%"}
         self.service.reply(self.account, {"messages": [{"from": "friend", "text": "周末一起吃饭吗"}]})
         status = self.finish()
         self.assertEqual(status["state"], "done", status)
         self.assertEqual(self.models.requests[-1]["prompt"]["count"], 1)
+        self.assertEqual(self.models.requests[-1]["prompt"]["countHabit"], "本人在相近情境的 3 次历史回复里一次发：1 条 100%")
         self.assertEqual(status["result"], {"messages": ["哈哈哈 这题太难了 你先说"]})
-        # 抽样的是本次检索到的样例本身，所以模型读到的 examples 和条数同源。
-        self.assertEqual([row["reply"] for row in self.count.call_args.args[0]],
+        self.assertEqual([row["reply"] for row in self.count.call_args.args[4]],
                          [row["reply"] for row in self.models.requests[-1]["prompt"]["examples"]])
 
     def test_reply_knows_the_analysed_self_and_retrieves_for_the_last_question_first(self):
@@ -110,7 +120,6 @@ class TrialTests(unittest.TestCase):
         persona.edit("big5_o", "喜欢尝试新东西", persona.meta("version", 0))
         _, tags = self.service._tags(self.account)
         tags.edit("add", "健身", "运动健身")
-        # The earlier turns are about dinner; the question is about homework.
         turns = [{"from": "friend", "text": "周末一起吃饭吗"}, {"from": "me", "text": "好呀"},
                  {"from": "friend", "text": "帮我看下作业"}]
         with mock.patch.object(Retrieval, "search", autospec=True, side_effect=Retrieval.search) as search:
@@ -142,7 +151,6 @@ class TrialTests(unittest.TestCase):
         self.assertTrue(all(call.args[1]["limit"] == 4 for call in search.call_args_list))
         self.assertEqual(self.service.reply_status(self.account)["depth"], "basic")
 
-        # 深度: the model names what to look up, each lookup is searched, then the reply thinks.
         self.core.plugin_settings = {"analysisDepth": "deep", "replyDepth": "deep", "analysisGrain": "6"}
         self.models.replies = [json.dumps({"queries": ["晚点看", " 晚点看 ", "作业", 3]}, ensure_ascii=False), REPLY]
         before = len(self.models.requests)
@@ -152,7 +160,7 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(status["state"], "done", status)
         plan, final = self.models.requests[before:]
         self.assertEqual((plan["step"], plan["options"]["thinking"]), ("self-trial-plan", False))
-        self.assertEqual(plan["prompt"]["conversation"], turns)
+        self.assertEqual(plan["prompt"]["conversation"], rounded(turns))
         self.assertEqual(status["queries"], ["晚点看", "作业"], "planned lookups are cleaned and deduplicated")
         queries = [call.args[1]["query"] for call in search.call_args_list]
         self.assertEqual(queries, ["对方：帮我看下作业", "晚点看", "作业", "对方：周末一起吃饭吗\n本人：好呀\n对方：帮我看下作业"])
@@ -161,7 +169,6 @@ class TrialTests(unittest.TestCase):
         self.assertLessEqual(len(final["prompt"]["examples"]), 16)
         self.assertEqual(len({row["id"] for row in status["sources"]}), len(status["sources"]))
 
-        # A plan the model cannot produce only narrows the search; the reply still comes.
         self.models.replies = [ModelError("invalid-output", "坏"), ModelError("invalid-output", "坏"),
                                ModelError("invalid-output", "坏"), REPLY]
         self.service.reply(self.account, {"messages": turns})
@@ -175,7 +182,7 @@ class TrialTests(unittest.TestCase):
     def test_auto_routes_depth_and_researches_the_timeline_for_personal_questions(self):
         self.build()
         store, _ = self.service.accounts[self.account]
-        TimelineStore(store)  # create the timeline tables for the synthetic store
+        TimelineStore(store)
         with store.lock, store.db:
             store.db.execute("INSERT INTO timeline_tracks(name,builtin,position,visible) VALUES('经历',1,0,1)")
             store.db.execute("INSERT INTO timeline_events(id,title,track,start_ms,precision) "
@@ -194,7 +201,7 @@ class TrialTests(unittest.TestCase):
         routing, final = self.models.requests[before:]
         self.assertEqual((routing["step"], routing["jsonMode"], routing["options"]["thinking"],
                           routing["options"]["maxOutputTokens"]), ("self-trial-route", True, False, 512))
-        self.assertEqual(routing["prompt"]["conversation"], turns)
+        self.assertEqual(routing["prompt"]["conversation"], rounded(turns))
         self.assertEqual([row["id"] for row in routing["prompt"]["timeline"]["events"]], ["e1"],
                          "only catalogued ids exist; the ghost id is dropped later")
         self.assertEqual((final["step"], final["options"]["maxOutputTokens"]), ("self-trial", 8192))
@@ -206,7 +213,6 @@ class TrialTests(unittest.TestCase):
                          ["对方：你未来的打算是什么？", "备考雅思", "最近打算",
                           "对方：周末一起吃饭吗\n本人：好呀\n对方：你未来的打算是什么？"])
 
-        # 一眼能答的问题不调研：路由选 basic，时间线不进 facts，检索只有聚焦查询。
         self.models.replies = [json.dumps({"depth": "basic", "research": {"events": [], "periods": [], "queries": []}},
                                           ensure_ascii=False), REPLY]
         self.service.reply(self.account, {"messages": [{"from": "friend", "text": "你的账号密码是多少啊"}]})
@@ -216,7 +222,6 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(final["prompt"]["facts"], [])
         self.assertLessEqual(len(final["prompt"]["examples"]), 4)
 
-        # 评测防泄漏：beforeTimeMs 同样截断路由目录，选中的条目随之消失。
         self.models.replies = [route, REPLY]
         self.service.reply(self.account, {"messages": turns, "beforeTimeMs": BASE + 1000})
         status = self.finish()
@@ -224,14 +229,12 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(self.models.requests[-2]["prompt"]["timeline"], {"events": [], "periods": []})
         self.assertEqual((status["depth"], status["research"]), ("deep", 0))
 
-        # 路由失败只降级：按标准档、不调研地直接回。
         self.models.replies = [ModelError("invalid-output", "坏")] * 3 + [REPLY]
         self.service.reply(self.account, {"messages": [{"from": "friend", "text": "你未来的打算是什么？"}]})
         status = self.finish()
         self.assertEqual((status["state"], status["depth"], status["research"]), ("done", "standard", 0), status)
 
     def test_simulation_researches_a_real_round_with_the_same_friend_first(self):
-        """回复调研 for 分析与建议 (2026-11-09): the conversation is real and samples of this friend lead."""
         self.build()
         turns = [{"from": "me", "text": "在的"}, {"from": "friend", "text": "周末一起吃饭吗"},
                  {"from": "friend", "text": "去吃火锅"}]
@@ -250,17 +253,16 @@ class TrialTests(unittest.TestCase):
         for request in (routing, final):
             self.assertIn("真实发出的消息", request["system"])
             self.assertNotIn("试用中生成", request["system"])
-        self.assertIn("连续发来的这一轮消息", final["system"])
+        self.assertIn(ROUND_RULES, final["system"])
+        self.assertIn("round=true 标记本轮来信", routing["system"])
         first = search.call_args_list[0]
         self.assertEqual((first.args[1].get("onlyUser"), first.args[2]), (True, "friend-a"),
                          "the same friend is searched first")
         self.assertTrue(final["prompt"]["examples"])
-        # Another friend's task cannot read or stop this job; groups never research.
         with self.assertRaises(SelfError):
             self.service.simulate_status(self.account, "friend-b", {"id": started["id"]})
         with self.assertRaises(SelfError):
             self.service.simulate(self.account, "room@chatroom", {"messages": turns})
-        # The 聊天试用 page keeps its own wording and its own job.
         self.assertEqual(self.service.reply_status(self.account), {"state": "idle"})
 
     def test_only_user_retrieval_lifts_the_two_per_contact_cap(self):
@@ -274,6 +276,129 @@ class TrialTests(unittest.TestCase):
         mixed = retrieval.search({"query": "对方：周末一起吃饭", "limit": 5}, "friend-a")
         self.assertLessEqual(sum(row["user"] == "friend-a" for row in mixed), 2)
 
+    def test_retrieval_scope_contact_and_global_are_explicit(self):
+        self.build()
+        store, _ = self.service.accounts[self.account]
+        retrieval = Retrieval(self.core, store, self.account)
+        contact = retrieval.search({"query": "周末一起吃饭", "scope": "contact", "limit": 5}, "friend-a")
+        self.assertTrue(all(row["user"] == "friend-a" for row in contact))
+        global_rows = retrieval.search({"query": "作业", "scope": "global", "limit": 5}, "friend-a")
+        self.assertTrue(global_rows)
+        self.assertTrue(all(row["user"] == "friend-b" and not row["sameContact"] for row in global_rows))
+        with self.assertRaises(SelfError):
+            retrieval.search({"query": "周末", "scope": "everything"}, "friend-a")
+        with mock.patch("self_retrieval.recall", return_value={"ids": [], "scores": {}, "used": False,
+                                                               "partial": False, "scanned": 0, "timings": {}}) as semantic:
+            retrieval.search({"query": "作业", "scope": "global", "limit": 5}, "friend-a")
+        self.assertIsNone(semantic.call_args.args[6])
+        self.assertIsNone(semantic.call_args.args[7])
+
+
+    def test_memory_service_temporarily_unavailable_or_account_changed(self):
+        self.build()
+        self.models.replies = [REPLY]
+        failures = [CoreError(503, "data-busy", "稍后重试"), CoreError(409, "account-changed", "账号已经变化")]
+        with mock.patch.object(self.core, "confirmed_memories", side_effect=failures):
+            params = {"messages": [{"from": "friend", "text": "一起喝点什么？"}], "depth": "basic"}
+            for state in ("done", "error"):
+                job = self.service.simulate(self.account, "friend-a", params)
+                self.finish()
+                self.assertEqual(self.service.simulate_status(self.account, "friend-a", {"id": job["id"]})["state"], state)
+        self.assertEqual(len(self.models.requests), 1)
+        self.assertNotIn("contactMemories", self.models.requests[0]["prompt"])
+
+    def test_unrelated_private_preferences_are_not_generic_topic_starters(self):
+        hobby = {"id": "hobby", "text": "喜欢做陶杯", "tags": ["爱好"], "status": "confirmed"}
+        boundary = {**hobby, "id": "boundary", "text": "希望独处时留点空间", "tags": ["边界", "爱好"]}
+        with mock.patch.object(self.core, "confirmed_memories", return_value=[boundary, hobby]) as read:
+            for question, expected in (("嗯嗯", []), ("你来找个话题吧", [{"text": hobby["text"]}])):
+                turns = [{"from": "friend", "text": question}]
+                self.assertEqual(contact_memories(self.core, self.account, "friend-a", turns), expected)
+            read.reset_mock()
+            self.assertEqual(contact_memories(self.core, self.account, "room@chatroom", turns), [])
+            read.assert_not_called()
+
+
+    PICTURE = {"mime": "image/png", "data": "iVBORw0KGgo="}
+    STICKER = [{"from": "friend", "text": "[表情「晚安」，画面见附图1]", "target": True}]
+
+
+    ROUND = [{"from": "me", "text": "在吗"},
+             {"from": "friend", "text": "在", "round": True},
+             {"from": "friend", "text": "周六几点见", "round": True, "quoteMessageId": "a" * 64},
+             {"from": "friend", "text": "那部电影你看了没", "round": True, "target": True}]
+
+    @staticmethod
+    def _points(messages, actions=("skip", "reply", "reply")):
+        return json.dumps({"points": [{"turn": turn, "action": action} for turn, action in zip((2, 3, 4), actions)],
+                           "messages": messages}, ensure_ascii=False)
+
+    def _auto_requests(self):
+        return [item for item in self.models.requests if item["step"] == "self-auto-reply"]
+
+
+    def test_auto_reply_points_with_broken_format_are_repaired_and_sent(self):
+        valid = {"text": "好", "sendAsVoice": False, "answers": [3, 4]}
+        cases = [
+            ("points-malformed", json.dumps({"points": [{"turn": 3, "action": "reply"}], "messages": [valid]})),
+            ("points-malformed", json.dumps({"messages": [{"text": "好", "sendAsVoice": False}]})),
+            ("points-malformed", self._points([valid], actions=("skip", "reply", "later"))),
+            ("answers-malformed", self._points([{"text": "好", "sendAsVoice": False}])),
+            ("answers-malformed", self._points([{**valid, "answers": [1, 3, 4]}])),
+            ("quote-dropped", self._points([{**valid, "answers": [4], "quoteTurn": 3},
+                                            {"text": "嗯", "sendAsVoice": False, "answers": [3]}])),
+        ]
+        params = {"messageId": "trigger", "messages": self.ROUND}
+        for note, reply in cases:
+            job = AutoReply(self.plugin, None, self.account, "friend-a", auto_conversation(params, False), None,
+                            "basic", "trigger", "execution")
+            with self.subTest(reply=reply):
+                value = job._reply_points(json.loads(reply))
+                self.assertIn(note, job.data["pointNotes"])
+                self.assertTrue(all(set(item) <= {"text", "sendAsVoice", "quoteTurn"} for item in value["messages"]))
+                self.assertNotIn("points", value)
+        missed = self._points([{**valid, "answers": [3]}])
+        job = AutoReply(self.plugin, None, self.account, "friend-a", auto_conversation(params, False), None,
+                        "basic", "trigger", "execution")
+        with self.assertRaises(SelfError) as error:
+            job._reply_points(json.loads(missed))
+        self.assertIn("像是漏答了", error.exception.message)
+        self.assertEqual(job._reply_points(json.loads(missed), strict=False)["messages"], [{"text": "好", "sendAsVoice": False}])
+        self.assertIn("reply-missed", job.data["pointNotes"])
+
+    def test_auto_reply_points_still_quote_an_earlier_friend_message_outside_the_round(self):
+        turns = [{"from": "friend", "text": "我下周去杭州", "quoteMessageId": "b" * 64},
+                 {"from": "me", "text": "好呀"}] + self.ROUND[1:]
+        params = {"messageId": "trigger", "messages": turns}
+        job = AutoReply(self.plugin, None, self.account, "friend-a", auto_conversation(params, False), None, "basic",
+                        "trigger", "execution")
+        self.assertEqual(job.round_turns, [3, 4, 5])
+        value = job._reply_points({"points": [{"turn": 3, "action": "skip"}, {"turn": 4, "action": "reply"},
+                                              {"turn": 5, "action": "reply"}],
+                                   "messages": [{"text": "杭州那边记得带伞", "sendAsVoice": False, "answers": [4, 5],
+                                                 "quoteTurn": 1}]})
+        self.assertEqual(value, {"messages": [{"text": "杭州那边记得带伞", "sendAsVoice": False, "quoteTurn": 1}]})
+
+
+    def test_trial_returns_only_the_selected_local_sticker_key(self):
+        self.build()
+        self.models.replies = ['{"messages":[],"sticker":2}']
+        items = [{"key": "a" * 32, "caption": "庆祝"}, {"key": "b" * 32, "caption": "尴尬"}]
+        self.service.reply(self.account, {"depth": "basic", "messages": [{"from": "friend", "text": "好尴尬"}],
+                                         "stickers": items})
+        self.assertEqual(self.finish()["result"], {"messages": [], "stickerKey": "b" * 32})
+        self.assertEqual(self.models.requests[-1]["prompt"]["stickers"], [
+            {"index": 1, "caption": "庆祝"}, {"index": 2, "caption": "尴尬"}])
+
+
+    def test_auto_sent_text_is_excluded_from_reply_samples_and_profile_corpus(self):
+        row = dialogue()[1]
+        self.assertIsNotNone(profile_message(row, self.account, "friend-a"))
+        self.assertIsNotNone(reply_sample_message(row, "friend-a"))
+        row["autoReply"] = True
+        self.assertIsNone(profile_message(row, self.account, "friend-a"))
+        self.assertIsNone(reply_sample_message(row, "friend-a"))
+
     def test_parse_route_cleans_the_router_answer(self):
         route = parse_route('前言 {"depth":"turbo","research":{"events":["a",3],"periods":[],'
                             '"queries":["  最近 ", "最近", 5]}} 后记')
@@ -281,14 +406,14 @@ class TrialTests(unittest.TestCase):
 
     def test_a_small_context_window_drops_the_last_examples_first(self):
         self.build()
-        self.models.context_tokens = 4096
+        self.models.context_tokens = 4500
         self.service.reply(self.account, {"messages": [{"from": "friend", "text": "周末一起吃饭吗"}]})
         self.assertEqual(self.finish()["state"], "done")
         request = self.models.requests[-1]
-        self.assertEqual(request["options"]["maxOutputTokens"], 1365, "the output cap fits the window")
+        self.assertEqual(request["options"]["maxOutputTokens"], 1500, "the output cap fits the window")
         self.assertLessEqual(len(request["system"]) + len(json.dumps(request["prompt"], ensure_ascii=False)),
-                             4096 - 1365 - 1000)
-        self.models.context_tokens, self.models.replies = 2048, [REPLY]  # too small to be real: the usual window is assumed
+                             4500 - 1500 - 1000)
+        self.models.context_tokens, self.models.replies = 2048, [REPLY]
         self.service.reply(self.account, {"messages": [{"from": "friend", "text": "周末一起吃饭吗"}]})
         self.assertEqual(self.finish()["state"], "done")
         self.assertEqual(self.models.requests[-1]["options"]["maxOutputTokens"], 8192)
@@ -319,7 +444,6 @@ class TrialTests(unittest.TestCase):
         friend = {"messages": [{"from": "friend", "text": "周末一起吃饭吗"}]}
         ready, logs = self.models.service, []
         self.plugin.log = lambda message, level="info": logs.append((level, message))
-        # Core's model listing answers 503 when the gateway's /models probe misses its deadline.
         failures = [CoreError(503, "upstream-unavailable", "统一模型网关暂时不可用或正在切换模型")]
 
         def flaky(refresh=False):
@@ -361,7 +485,6 @@ class TrialTests(unittest.TestCase):
     def test_eval_guards_default_to_unchanged_retrieval_and_pass_through(self):
         self.build()
         turns = [{"from": "friend", "text": "周末一起吃饭吗"}]
-        # 不传评测参数时行为不变：检索请求不带截断或排除键。
         with mock.patch.object(Retrieval, "search", autospec=True, side_effect=Retrieval.search) as search:
             self.service.reply(self.account, {"messages": turns})
             self.assertEqual(self.finish()["state"], "done")
@@ -388,7 +511,6 @@ class TrialTests(unittest.TestCase):
             self.assertEqual(call.args[1].get("beforeTimeMs"), BASE + 3000)
         status = self.service.reply_status(self.account)
         self.assertTrue(status["sources"], "the earliest exchange stays visible")
-        # 合成对话的回复时间依次是 BASE+2s/4s/6s，截断后只剩每段对话的第一条。
         self.assertTrue(all(row["reply"].endswith("0") for row in status["sources"]), status["sources"])
 
     def test_eval_exclude_sample_ids_drops_that_sample_from_the_examples(self):
@@ -421,17 +543,338 @@ class TrialTests(unittest.TestCase):
             with self.assertRaises(SelfError):
                 parse(raw)
 
-    def test_bubble_count_follows_the_real_samples_not_a_fixed_shape(self):
-        rows = [{"reply": "好"}, {"reply": "哈哈\n行"}, {"reply": "一\n二\n三\n四"}, {"reply": "\n".join("八" * 8)}]
-        self.assertEqual({bubble_count(rows) for _ in range(400)}, {1, 2, 4, MAX_MESSAGES})
-        self.assertEqual(bubble_count(rows[:1]), 1)
-        self.assertEqual({bubble_count([]) for _ in range(200)}, set(NO_SAMPLE_COUNTS))
+    @staticmethod
+    def _history(pattern, start=BASE, step=10_000_000):
+        """One friend message then ``count`` of mine per round, rounds ``step`` ms apart, seq with gaps."""
+        rows, seq = [], 0
+        for number, count in enumerate(pattern):
+            when = start + number * step
+            seq += 3
+            rows.append({"seq": seq, "side": "other", "time": when})
+            for offset in range(count):
+                seq += 1
+                rows.append({"seq": seq, "side": "self", "time": when + 1000 * (offset + 1)})
+        return rows
+
+    class HistoryCore:
+        def __init__(self, rows):
+            self.rows, self.reads = rows, []
+
+        def history_status(self, account, user):
+            return {"watermark": {"seq": self.rows[-1]["seq"]} if self.rows else None}
+
+        def history_messages(self, account, user, after=None, limit=500):
+            self.reads.append((after, limit))
+            rows = [row for row in self.rows if row["seq"] > (after or 0)]
+            return {"messages": [dict(row) for row in rows[:limit]], "next": rows[limit - 1]["seq"] if len(rows) > limit else None}
+
+    def test_count_habit_comes_from_this_friend_then_the_samples_then_the_default(self):
+        self.count.stop()
+        core = self.HistoryCore(self._history([1, 1, 1, 2, 2, 3]))
+        habit = count_habit(core, self.account, "friend-a", None, [{"reply": "好"}])
+        self.assertEqual(habit, {"typical": 2, "source": "friend",
+                                 "line": "本人回这位好友时一次发：1 条 50%、2 条 33%、3 条及以上 17%（6 轮）"})
+        samples = [{"reply": "好"}, {"reply": "好"}, {"reply": "好"}, {"reply": "一\n二\n三"}]
+        thin = self.HistoryCore(self._history([3, 3, 3, 3]))
+        self.assertEqual(count_habit(thin, self.account, "friend-a", None, samples),
+                         {"typical": 1, "source": "samples", "line": "本人在相近情境的 4 次历史回复里一次发：1 条 75%、3 条及以上 25%"})
+        self.assertEqual(count_habit(core, self.account, None, None, samples)["source"], "samples", "no friend, no habit read")
+        self.assertEqual(count_habit(thin, self.account, "friend-a", None, []), {"typical": 2, "source": "default", "line": None})
+        broken = mock.Mock(history_status=mock.Mock(side_effect=CoreError(503, "data-busy", "忙")))
+        self.assertEqual(friend_counts(broken, self.account, "friend-a"), [])
+
+    def test_count_habit_only_reads_messages_before_the_evaluation_cut(self):
+        rows = self._history([1] * 6 + [4] * 6)
+        core = self.HistoryCore(rows)
+        cut = rows[[row["side"] for row in rows].index("other", 12)]["time"]
+        self.assertEqual(friend_counts(core, self.account, "friend-a", cut), [1] * 6)
+        self.assertEqual(friend_counts(core, self.account, "friend-a", cut + 2500), [1] * 6 + [2], "a run cut mid-way")
+        self.assertEqual(friend_counts(core, self.account, "friend-a"), [1] * 6 + [4] * 6)
+        long = self.HistoryCore(self._history([1] * 900))
+        friend_counts(long, self.account, "friend-a", BASE + 500 * 10_000_000)
+        self.assertLessEqual(len(long.reads), 20 + self_trial.HABIT_ROWS // self_trial.HABIT_PAGE + 2)
+
+    def test_trial_points_are_lenient_and_answered_reply_points_raise_the_cap(self):
+        self.build()
+        self.count.return_value = {"typical": 1, "source": "friend", "line": "本人回这位好友时一次发：1 条 100%（9 轮）"}
+        turns = [{"from": "me", "text": "在吗"}, {"from": "friend", "text": "在"},
+                 {"from": "friend", "text": "周六几点见"}, {"from": "friend", "text": "那部电影你看了没"}]
+        answer = {"points": [{"turn": 2, "action": "skip"}, {"turn": 3, "action": "reply"}, {"turn": 4, "action": "reply"}],
+                  "messages": [{"text": "三点", "answers": [3]}, {"text": "还没看", "answers": [4]}, {"text": "你呢", "answers": []}]}
+        self.models.replies = [json.dumps(answer, ensure_ascii=False)]
+        self.service.reply(self.account, {"messages": turns, "depth": "basic"})
+        status = self.finish()
+        self.assertEqual(status["result"], {"messages": ["三点", "还没看 你呢"]})
+        self.assertEqual((status["count"], status["countSource"], status["countCap"]), (1, "friend", 2))
+        request = self.models.requests[-1]
+        self.assertEqual(request["prompt"]["count"], 1)
+        self.assertEqual(request["prompt"]["countHabit"], "本人回这位好友时一次发：1 条 100%（9 轮）")
+        self.assertEqual([turn.get("turn") for turn in request["prompt"]["conversation"]], [None, 2, 3, 4])
+        self.assertEqual([turn.get("round") for turn in request["prompt"]["conversation"]], [None, True, True, True])
+        self.assertIn(ROUND_RULES, request["system"])
+        self.assertIn("不要为凑条数添内容", request["system"])
+        self.assertIn('"messages":[{"text":"第一条回复","answers":[2]},{"text":"第二条回复","answers":[3,4]}]}', request["system"])
+        self.assertNotIn("sendAsVoice", request["system"])
+        for reply in ({**answer, "messages": [{"text": "三点", "answers": [3]}]}, {"messages": ["三点", "电影还没看"]}):
+            calls = len(self.models.requests)
+            self.models.replies = [json.dumps(reply, ensure_ascii=False)]
+            self.service.reply(self.account, {"messages": turns, "depth": "basic"})
+            status = self.finish()
+            self.assertEqual(status["state"], "done", status)
+            self.assertEqual(len(self.models.requests), calls + 1)
+            self.assertEqual(len(status["result"]["messages"]), 1)
+            self.assertTrue(status["pointNotes"])
+
+    def test_trial_user_only_sets_whose_count_habit_applies(self):
+        self.build()
+        turns = [{"from": "friend", "text": "周末一起吃饭吗"}]
+        with mock.patch.object(Retrieval, "search", autospec=True, side_effect=Retrieval.search) as search:
+            self.service.reply(self.account, {"messages": turns, "user": "friend-a", "beforeTimeMs": BASE + 99_000})
+            self.assertEqual(self.finish()["state"], "done")
+        self.assertEqual(self.count.call_args.args[2:4], ("friend-a", BASE + 99_000))
+        self.assertTrue(all(call.args[2] is None and "onlyUser" not in call.args[1] for call in search.call_args_list),
+                        "retrieval stays that of a trial without a friend")
+        self.assertNotIn("contactMemories", self.models.requests[-1]["prompt"])
+        self.service.reply(self.account, {"messages": turns})
+        self.finish()
+        self.assertIsNone(self.count.call_args.args[2])
+        for bad in ("room@chatroom", "", 3, "a/b"):
+            with self.assertRaises(SelfError):
+                self.service.reply(self.account, {"messages": turns, "user": bad})
+
+
+    def test_shared_count_rule_is_deterministic(self):
+        from kyf_plugin import reply_counts
+        self.assertEqual(reply_counts.typical([1] * 6 + [2] * 3 + [3]), 2)
+        self.assertEqual(reply_counts.typical([1] * 8 + [4] * 2), 1)
+        self.assertEqual(reply_counts.typical([]), 2, "the default (1, 1, 2)")
+        self.assertEqual(reply_counts.cap(1, 3), 3)
+        self.assertEqual(reply_counts.cap(2, 0), 2)
+        self.assertEqual(reply_counts.cap(1, 9), MAX_MESSAGES)
+        rows = [{"side": "other", "time_ms": 1}, {"side": "self", "time_ms": 2}, {"side": "self", "time_ms": 3},
+                {"side": "system", "time_ms": 4}, {"side": "self", "time_ms": 5},
+                {"side": "other", "time_ms": 6}, {"side": "self", "time_ms": 6 + reply_counts.GAP_MS + 1}]
+        self.assertEqual(reply_counts.reply_counts(rows), [2])
+
+
+    def test_fit_plan_merges_without_losing_text(self):
+        quote = "a" * 64
+        items = [{"text": "一", "sendAsVoice": False}, {"text": "二", "sendAsVoice": False, "quoteMessageId": quote},
+                 {"text": "三", "sendAsVoice": True}]
+        self.assertEqual(fit_plan(items, 2), [items[0], {"text": "二 三", "sendAsVoice": False, "quoteMessageId": quote}])
+        self.assertEqual(fit_plan(items, 3), items)
+        self.assertEqual(fit_plan(items, None), items)
+        self.assertEqual(fit_plan([{"text": "一", "sendAsVoice": True}, {"text": "二", "sendAsVoice": True}], 1),
+                         [{"text": "一 二", "sendAsVoice": True}])
+        self.assertEqual(fit_plan(["坏", "坏"], 1), ["坏", "坏"], "malformed plans are left for reply_plan")
 
     def test_fit_merges_surplus_and_keeps_shorter_replies(self):
         self.assertEqual(fit(["一", "二", "三"], 2), ["一", "二 三"])
         self.assertEqual(fit(["一", "二", "三"], 1), ["一 二 三"])
         self.assertEqual(fit(["一"], 3), ["一"])
         self.assertEqual(len(fit(["长" * MESSAGE_CHARS, "短"], 1)[0]), MESSAGE_CHARS)
+
+
+    EVAL_SETTINGS = {"analysisDepth": "deep", "replyDepth": "basic", "analysisGrain": "6"}
+    MEMORY = {"id": "drink", "text": "喝茶选无糖", "tags": ["偏好与忌口"], "status": "confirmed"}
+    PLAN = json.dumps({"queries": []})
+    SENDABLE = '{"messages":[{"text":"好呀","sendAsVoice":false}]}'
+
+    def _simulated(self, params, user="friend-a"):
+        started = self.service.simulate(self.account, user, params)
+        self.finish()
+        return self.service.simulate_status(self.account, user, {"id": started["id"]}), started["id"]
+
+    def test_simulate_without_evaluation_parameters_keeps_the_request_unchanged(self):
+        """缺省参数时请求逐字节不变：系统提示、prompt 字段、step 名、产物形状、关系记忆照读。"""
+        self.build()
+        self.models.replies = [self.PLAN, REPLY]
+        turns = [{"from": "me", "text": "在的"}, {"from": "friend", "text": "周末一起吃饭吗"}]
+        with mock.patch.object(self.core, "confirmed_memories", return_value=[self.MEMORY]) as read:
+            status, identifier = self._simulated({"messages": turns})
+        self.assertEqual(status["state"], "done", status)
+        self.assertEqual(status["result"], {"messages": ["好呀", "周六中午行不"], "timeline": []})
+        request = self.models.requests[-1]
+        self.assertEqual(request["step"], "self-trial", "a non-sendable research reply keeps the trial step")
+        self.assertEqual(request["system"], PRIVATE_DIALOGUE + "\n" + "\n".join([
+            self_trial.ROLE, self_trial.INPUT, self_trial.ANSWER, self_trial.STYLE + self_trial.COUNT_RULE,
+            self_trial.SELF_QUESTIONS, self_trial.REAL_ME, self_trial.EXAMPLES,
+            self_trial.DATA + self_trial.OWN_VOICE, self_trial.TRIAL_FORMAT]))
+        prompt = request["prompt"]
+        self.assertEqual(set(prompt), {"profile", "facts", "tags", "conversation", "count", "contactMemories",
+                                       "examples"})
+        self.assertEqual(prompt["conversation"], [{"from": "me", "text": "在的"},
+                                                  {"from": "friend", "text": "周末一起吃饭吗", "round": True}])
+        self.assertEqual(prompt["contactMemories"], [{"text": self.MEMORY["text"]}])
+        read.assert_called_once_with(self.account, "friend-a")
+        self.assertIn(identifier, self.service.simulations)
+        self.assertEqual(self.service.eval_simulations, {})
+        self.assertFalse(hasattr(self.service, "auto_reply"))
+        for key in ("recallCount", "usedCount", "semanticPartial", "semanticScanned", "pointRetries"):
+            self.assertNotIn(key, status)
+        self.assertNotIn("target", prompt["conversation"][-1])
+        self.assertEqual((request["jsonMode"], request["options"]["maxOutputTokens"]), (True, 8192))
+        self.assertNotIn("thinking", request["options"], "the reply keeps the model's own reasoning")
+
+
+    def test_any_evaluation_parameter_leaves_contact_memories_out(self):
+        """只要带任一评测参数：confirmed_memories 不被调用，prompt 里没有非空 contactMemories。"""
+        self.build()
+        turns = [{"from": "friend", "text": "周末一起吃饭吗"}]
+        with mock.patch.object(self.core, "confirmed_memories", return_value=[self.MEMORY]) as read:
+            for extra in ({"beforeTimeMs": BASE + 10_000}, {"excludeSampleIds": ["ghost"]},
+                          {"excludeMessageIds": ["m1"]}, {"asAutoReply": True}):
+                with self.subTest(extra=extra):
+                    self.models.replies = [self.SENDABLE if "asAutoReply" in extra else REPLY]
+                    status, _ = self._simulated({"messages": turns, "depth": "basic", **extra})
+                    self.assertEqual(status["state"], "done", status)
+                    self.assertNotIn("contactMemories", self.models.requests[-1]["prompt"])
+        read.assert_not_called()
+        for bad in ({"asAutoReply": "yes"}, {"beforeTimeMs": 0}, {"excludeSampleIds": "m2"},
+                    {"excludeMessageIds": [1]}):
+            with self.subTest(bad=bad), self.assertRaises(SelfError) as caught:
+                self.service.simulate(self.account, "friend-a", {"messages": turns, **bad})
+            self.assertEqual(caught.exception.code, "invalid-request")
+
+    def test_evaluation_jobs_live_in_their_own_table_with_their_own_limit(self):
+        self.build()
+        self.core.plugin_settings = dict(self.EVAL_SETTINGS)
+        gate = threading.Event()
+        self.models.gate = gate
+        self.models.replies = [self.SENDABLE] * 8
+        turns = [{"from": "friend", "text": "周末一起吃饭吗"}]
+        evaluation = {"messages": turns, "asAutoReply": True}
+        first = self.service.simulate(self.account, "friend-a", evaluation)
+        second = self.service.simulate(self.account, "friend-a", evaluation)
+        with self.assertRaises(SelfError) as caught:
+            self.service.simulate(self.account, "friend-a", evaluation)
+        self.assertEqual(caught.exception.code, "service-busy", "评测并发上限是 2")
+        production = self.service.simulate(self.account, "friend-a", {"messages": turns, "depth": "basic"})
+        self.assertEqual({first["id"], second["id"]}, set(self.service.eval_simulations))
+        self.assertEqual(set(self.service.simulations), {production["id"]})
+        self.assertEqual(self.service.simulate_status(self.account, "friend-a", {"id": first["id"]})["id"], first["id"])
+        self.assertEqual(self.service.simulate_status(self.account, "friend-a",
+                                                      {"id": production["id"]})["id"], production["id"])
+        with self.assertRaises(SelfError):
+            self.service.simulate_status(self.account, "friend-b", {"id": first["id"]})
+        gate.set()
+        self.finish()
+        self.assertEqual(self.service.simulate_status(self.account, "friend-a", {"id": first["id"]})["state"], "done")
+
+    def test_evaluation_guards_reach_retrieval_through_simulate(self):
+        self.build()
+        turns = [{"from": "friend", "text": "周末一起吃饭吗"}]
+        with mock.patch.object(Retrieval, "search", autospec=True, side_effect=Retrieval.search) as search:
+            self.models.replies = [self.PLAN, REPLY]
+            status, _ = self._simulated({"messages": turns, "beforeTimeMs": BASE + 3000})
+        self.assertEqual(status["state"], "done", status)
+        self.assertTrue(search.call_args_list)
+        for call in search.call_args_list:
+            self.assertEqual(call.args[1].get("beforeTimeMs"), BASE + 3000)
+        self.assertTrue(status["sources"])
+        self.assertTrue(all(row["reply"].endswith("0") for row in status["sources"]), status["sources"])
+        with mock.patch.object(Retrieval, "search", autospec=True, side_effect=Retrieval.search) as search:
+            self.models.replies = [self.PLAN, REPLY]
+            self._simulated({"messages": turns})
+        for call in search.call_args_list:
+            self.assertNotIn("beforeTimeMs", call.args[1])
+            self.assertNotIn("excludeMessageIds", call.args[1])
+        top = status["sources"][0]["id"]
+        self.models.replies = [self.PLAN, REPLY]
+        excluded, _ = self._simulated({"messages": turns, "excludeSampleIds": [top]})
+        self.assertNotIn(top, {row["id"] for row in excluded["sources"]})
+
+    def test_as_auto_reply_can_skip_and_reports_its_diagnostics(self):
+        self.build()
+        self.core.plugin_settings = dict(self.EVAL_SETTINGS)
+        self.models.replies = ['{"skip":true,"reason":"对方说晚安了"}']
+        status, _ = self._simulated({"messages": [{"from": "friend", "text": "晚安"}], "asAutoReply": True})
+        self.assertEqual(status["state"], "done", status)
+        self.assertEqual(status["result"], {"skip": True, "reason": "对方说晚安了"})
+        self.assertNotIn("timeline", status["result"])
+        for key in ("mode", "recallCount", "usedCount", "semanticPartial", "semanticScanned", "pointRetries"):
+            self.assertIn(key, status)
+        self.assertGreaterEqual(status["recallCount"], status["usedCount"])
+        self.assertEqual(status["usedCount"], len(status["sources"]))
+        self.assertEqual(status["pointRetries"], 0)
+
+    def test_eval_exclude_message_ids_drops_that_friend_sample_from_simulate(self):
+        """excludeMessageIds 在 simulate 路径上真的生效（search 只对同联系人应用它）。"""
+        self.build()
+        turns = [{"from": "friend", "text": "周末一起吃饭吗"}]
+        self.models.replies = [self.PLAN, REPLY]
+        baseline, _ = self._simulated({"messages": turns})
+        self.assertTrue(baseline["sources"])
+        store, _ = self.service.accounts[self.account]
+        own = [row for row in baseline["sources"] if row["user"] == "friend-a"]
+        self.assertTrue(own, "this friend's own samples are retrieved")
+        evidence = json.loads(store.rows("SELECT evidence FROM samples WHERE id=?", (own[0]["id"],))[0]["evidence"])
+        excluded_ids = [item["id"] for item in evidence]
+        self.models.replies = [self.PLAN, REPLY]
+        status, _ = self._simulated({"messages": turns, "excludeMessageIds": excluded_ids})
+        self.assertEqual(status["state"], "done", status)
+        self.assertNotIn(own[0]["id"], {row["id"] for row in status["sources"]})
+        self.assertTrue(any(row["user"] != "friend-a" for row in status["sources"]))
+
+    def test_production_and_evaluation_tables_evict_independently(self):
+        self.build()
+        self.core.plugin_settings = dict(self.EVAL_SETTINGS)
+        self.models.replies = [self.SENDABLE] * 80
+        turns = [{"from": "friend", "text": "周末一起吃饭吗"}]
+        evaluation = {"messages": turns, "asAutoReply": True}
+        production = {"messages": turns, "depth": "basic"}
+        _, first_eval = self._simulated(evaluation)
+        _, first_production = self._simulated(production)
+        for _ in range(self.service.KEEP_SIMULATIONS + 3):
+            self._simulated(production)
+        self.assertNotIn(first_production, self.service.simulations)
+        self.assertLessEqual(len(self.service.simulations), self.service.KEEP_SIMULATIONS + 1)
+        self.assertIn(first_eval, self.service.eval_simulations, "production churn never evicts an evaluation job")
+        self.assertEqual(len(self.service.eval_simulations), 1)
+        for _ in range(self.service.KEEP_EVAL_SIMULATIONS + 3):
+            self._simulated(evaluation)
+        self.assertNotIn(first_eval, self.service.eval_simulations)
+        self.assertLessEqual(len(self.service.eval_simulations), self.service.KEEP_EVAL_SIMULATIONS + 1)
+        self.assertLessEqual(len(self.service.simulations), self.service.KEEP_SIMULATIONS + 1)
+
+
+    def test_as_auto_reply_depth_falls_back_to_the_plugin_setting(self):
+        self.build()
+        self.core.plugin_settings = dict(self.EVAL_SETTINGS)
+        turns = [{"from": "friend", "text": "周末一起吃饭吗"}]
+        self.models.replies = [self.SENDABLE]
+        status, _ = self._simulated({"messages": turns, "asAutoReply": True})
+        self.assertEqual((status["depth"], self.models.requests[-1]["options"]["maxOutputTokens"]), ("basic", 1024))
+        self.models.replies = [self.PLAN, self.SENDABLE]
+        status, _ = self._simulated({"messages": turns, "asAutoReply": True, "depth": "deep"})
+        self.assertEqual((status["depth"], self.models.requests[-1]["options"]["maxOutputTokens"]), ("deep", 8192))
+        self.models.replies = [self.PLAN, REPLY]
+        status, _ = self._simulated({"messages": turns})
+        self.assertEqual(status["depth"], "deep")
+
+    def test_point_notes_do_not_cause_retries_but_protocol_errors_still_do(self):
+        self.build()
+        self.core.plugin_settings = dict(self.EVAL_SETTINGS)
+        round_turns = [{"from": "me", "text": "在吗"}, {"from": "friend", "text": "在", "round": True},
+                       {"from": "friend", "text": "周六几点见", "round": True}]
+
+        def points(messages):
+            return json.dumps({"points": [{"turn": 2, "action": "reply"}, {"turn": 3, "action": "reply"}],
+                               "messages": messages}, ensure_ascii=False)
+
+        self.models.replies = [points([{"text": "三点", "sendAsVoice": False, "answers": [2]}])]
+        status, _ = self._simulated({"messages": round_turns, "asAutoReply": True})
+        self.assertEqual(status["state"], "done", status)
+        self.assertEqual(status["result"], {"messages": [{"text": "三点", "sendAsVoice": False}]})
+        self.assertEqual(status["pointNotes"], ["reply-missed"])
+        self.assertEqual(status["pointRetries"], 0)
+        self.assertNotIn("上一次输出没有通过检查", self.models.requests[-1]["system"])
+        self.models.replies = ['{"messages":[{"text":"好呀","sendAsVoice":true}]}',
+                               ModelError("empty-response", "上游流中断"), self.SENDABLE]
+        status, _ = self._simulated({"messages": round_turns, "asAutoReply": True})
+        self.assertEqual(status["state"], "done", status)
+        self.assertEqual(status["pointRetries"], 0)
+        self.assertEqual(len(self.models.requests[-3:]), 3)
 
 
 if __name__ == "__main__":

@@ -26,4 +26,9 @@ contextBridge.exposeInMainWorld("desktopHost", Object.freeze({
       return Promise.resolve(false);
     return ipcRenderer.invoke("history:image", scope, true);
   },
+  startImageDrag(scope) {
+    if (!topFrame() || !navigator.userActivation.isActive || !scope || typeof scope !== "object") return;
+    ipcRenderer.send("history:image-drag", { account: scope.account, user: scope.user, id: scope.id });
+  },
+  releaseImageDrag() { if (topFrame()) ipcRenderer.send("history:image-drag-release"); },
 }));

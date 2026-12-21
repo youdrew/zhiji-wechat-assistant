@@ -19,12 +19,12 @@
 
 <table>
   <tr>
-    <td width="50%" align="center"><strong>读懂聊天</strong><br><a href="assets/showcase/chat-2.2.png"><img src="assets/showcase/chat-2.2.png" width="100%" alt="完整聊天主界面：本轮解读、三种回复方案与底部聊天助手"></a></td>
-    <td width="50%" align="center"><strong>分析自己</strong><br><a href="assets/showcase/self-2.2.png"><img src="assets/showcase/self-2.2.png" width="100%" alt="自我剖析完整页面：性格时间线、MBTI 与依恋倾向图表，全部为虚构数据"></a></td>
+    <td width="50%" align="center"><strong>读懂聊天</strong><br><a href="assets/showcase/chat-2.4.png"><img src="assets/showcase/chat-2.4.png" width="100%" alt="聊天主界面的会话分组、合并转发与回复建议"></a></td>
+    <td width="50%" align="center"><strong>分析自己</strong><br><a href="assets/showcase/self-2.4.png"><img src="assets/showcase/self-2.4.png" width="100%" alt="自我剖析完整页面：性格时间线、MBTI 与依恋倾向图表，全部为虚构数据"></a></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><strong>了解他人</strong><br><a href="assets/showcase/timeline-2.2.png"><img src="assets/showcase/timeline-2.2.png" width="100%" alt="知己分析完整窗口：导航栏目、好友时间线与虚构的共同经历"></a></td>
-    <td width="50%" align="center"><strong>扩展功能</strong><br><a href="assets/showcase/extensions-2.2.png"><img src="assets/showcase/extensions-2.2.png" width="100%" alt="实际插件设置页：六个内置插件及各自的设置与启停入口"></a></td>
+    <td width="50%" align="center"><strong>了解他人</strong><br><a href="assets/showcase/timeline-2.4.png"><img src="assets/showcase/timeline-2.4.png" width="100%" alt="知己分析完整窗口：导航栏目、好友时间线与虚构的共同经历"></a></td>
+    <td width="50%" align="center"><strong>扩展功能</strong><br><a href="assets/showcase/extensions-2.4.png"><img src="assets/showcase/extensions-2.4.png" width="100%" alt="实际插件设置页：六个内置插件及各自的设置与启停入口"></a></td>
   </tr>
 </table>
 
@@ -33,6 +33,8 @@
 **读懂消息里的意思，和聊天助手一起准备回应。**
 
 - 回看单聊与群聊，按关键词和日期查找，浏览图片、语音与视频；双击会话可在独立窗口打开。
+- 可自定义会话分组，用“待我回复”查找还没回的消息。支持展开合并转发记录，查看红包祝福语。
+- 在图片预览中按 Ctrl+C 复制图片，也可以把图片和表情拖到其他应用。拖出时，客户端将文件临时保存在系统临时目录，后续拖出图片时会清理超过一天的缓存。
 - 可为每位好友分别开启“分析”和“建议”。对方连续发来的消息按一轮解读，每轮可生成三种回复方案。
 - 在聊天输入框下方打开工具，选择方案后复制或放入草稿，再改成自己的表达。
 
@@ -42,7 +44,8 @@
 
 - 整理自己的资料与标签，回看经历时间线、性格与三观分析，并核对聊天依据。
 - 建立可检索的表达知识库，在“聊天试用”中观察模拟回答，逐步校正对自己的描述。
-- 分析与模拟都可以作为反思的起点，由你结合实际经历判断。
+- 通过依恋时间线对比不同阶段的互动倾向，结合原文判断。分析和模拟仅供反思。
+- 首次分析完成后，可在插件设置中管理自动更新。新消息触发的后台分析可能产生模型费用。
 
 [体验自我剖析互动演示 →](https://zhiji.eugenepage.com/demo/self/index.html)
 
@@ -51,6 +54,7 @@
 **记住 TA 的近况、偏好，和你们共同的经历。**
 
 - 查看好友概述、标签、聊天分析与关系趋势；偏好、边界和共同经历由你确认，可以编辑、删除并回查原文。
+- 已经失效的记忆可以作废，保留原文与依据，并停止将其用于回复。
 - 在时间线中查看已发生的事与未来计划，按主题整理、展开事件并核对聊天依据。
 - 在好友“聊天试用”中尝试不同表达、准备话题；模拟回答不代表好友本人或其真实想法。
 
@@ -101,7 +105,7 @@ Windows 安装包和校验文件见[最新正式版本](https://github.com/youdr
 
 安装脚本可下载知己、检查安装包哈希并发起账号配对。你在安装界面和知己授权窗口确认后，Agent 继续检查连接。详细步骤及当前验收范围见[安装说明](https://zhiji.eugenepage.com/install.html)。
 
-从[官方 v2.2.0 发布附件](https://github.com/youdrew/zhiji-wechat-assistant/releases/tag/v2.2.0)下载 `install-zhiji.ps1`，也可以自行运行。例如 Codex 使用
+从[官方最新发布附件](https://github.com/youdrew/zhiji-wechat-assistant/releases/latest)下载 `install-zhiji.ps1`，也可以自行运行。例如 Codex 使用
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install-zhiji.ps1 -Client codex

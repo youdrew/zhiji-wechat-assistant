@@ -1,9 +1,6 @@
 """Independent, time-bounded semantic recall over all eligible SQLite vectors.
 
-The lexical candidate set never limits this route. NumPy uses bounded blocks;
-missing numerical dependencies or encoder failures leave lexical search usable.
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import heapq
 import threading
 import time
@@ -20,11 +17,7 @@ _RUNTIME_READY = threading.Event()
 
 
 def numerical_runtime():
-    """Never load DLLs synchronously in a status/search RPC.
-
-    On Windows a first NumPy import can be delayed by cold DLL loading or virus
-    scanning. The local library must keep answering while that happens.
-    """
+    """Never load DLLs synchronously in a status/search RPC."""
     global _TRIED
     with _RUNTIME_LOCK:
         if not _TRIED:
@@ -64,19 +57,35 @@ def runtime_status():
 
 
 def recall(core, store, account, query, source, before, user=None, before_seq=None):
-    result = {"ids": [], "scores": {}, "used": False, "partial": False, "scanned": 0}
+    timings = {}
+    result = {"ids": [], "scores": {}, "used": False, "partial": False, "scanned": 0, "timings": timings}
     np = numerical_runtime()
     if not query.strip() or np is None:
         return result
+    step, mark = "status", time.monotonic()
+
+    def lap(name):
+        nonlocal step, mark
+        now = time.monotonic()
+        timings[step + "Ms"] = round((now - mark) * 1000)
+        step, mark = name, now
     try:
         info = model_info(status(core, account))
+        lap("count")
         index = VectorStore(store)
         if not info or index.counts(info)["indexedSamples"] == 0:
+            lap("done")
+            timings["skipped"] = "not-ready" if not info else "no-vectors"
             return result
+        lap("embed")
         response = core.embed(account, [query[-2400:]], kind="query")
         encoded = vectors(response, info, 1)[0]
+        lap("recheck")
         if model_info(status(core, account)) != info:
+            lap("done")
+            timings["skipped"] = "model-changed"
             return result
+        lap("scan")
         query_vector = np.asarray(encoded, dtype=np.float32)
         heap, after = [], ""
         started = time.monotonic()
@@ -102,12 +111,13 @@ def recall(core, store, account, query, source, before, user=None, before_seq=No
                         heapq.heapreplace(heap, entry)
             result["scanned"] += len(batch)
             if time.monotonic() - started >= SCAN_SECONDS:
-                # Do not silently call a truncated scan full semantic coverage.
                 result["partial"] = bool(index.scan_page(info, source, before, user, before_seq, after, size=1))
                 break
         ranked = sorted(heap, reverse=True)
         result.update(ids=[identifier for _, identifier in ranked], scores={identifier: score for score, identifier in ranked}, used=True)
-    except Exception:
-        # No source text, paths, provider errors or vectors belong in UI errors.
+        lap("done")
+    except Exception as exc:
+        lap("done")
+        timings["failed"] = f"{list(timings)[-1].removesuffix('Ms')}:{type(exc).__name__}:{getattr(exc, 'code', '') or ''}"[:80]
         return {**result, "used": False, "ids": [], "scores": {}}
     return result

@@ -1,13 +1,6 @@
 """本人画像: a short, read-only text of the 自我剖析 conclusions for another plugin's prompt.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-Added 2026-11-09 for 分析与建议 (kyf.message-insights): the reply suggestions for a friend's
-round of messages also see who the user is and what they are going through lately.
-Modified 2026-11-09: compact lines only. Self-reports and the user's own notes stay as written,
-an inference shrinks to its dimension and leaning, and 近况 keeps only periods that started
-within a year and events of the last four months: the timeline marks many old periods as never
-ended, and those are not what the user is going through now. Nothing here calls a model or writes.
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import re
 
 from self_contracts import integer, now_ms
@@ -22,8 +15,7 @@ RECENT_EVENTS = 8
 DAY_MS = 86_400_000
 PERIOD_DAYS, EVENT_DAYS = 365, 120
 NOTE_CHARS, REPORT_CHARS, GIST_CHARS = 100, 60, 40
-# How the user talks and relates; political and moral-foundation leanings do not shape a chat reply.
-REPLY_DIMENSIONS = ("big5_", "att_", "val_")
+REPLY_DIMENSIONS = ("big5_", "att_", "val_", "er_", "need_", "ppr_", "cap_", "conflict", "ipc_")
 
 
 def _clip(text, limit):
@@ -65,7 +57,6 @@ def recent_lines(catalog, before):
         start = period.get("startMs")
         if period.get("ongoing") and isinstance(start, int) and 0 <= before - start <= PERIOD_DAYS * DAY_MS:
             lines.append("近况·进行中：" + " ".join(part for part in (period.get("when"), period["title"]) if part))
-    # Plans dated in the future are not what happened lately.
     events = [event for event in catalog["events"]
               if isinstance(event.get("startMs"), int) and 0 <= before - event["startMs"] <= EVENT_DAYS * DAY_MS]
     for event in events[:RECENT_EVENTS]:
@@ -88,7 +79,6 @@ def portrait(store, tags, params):
     before = params.get("beforeTimeMs")
     before = before if type(before) is int and before > 0 else None
     recent = recent_lines(timeline_catalog(store, before, with_start=True), before or now_ms())
-    # Who the user is, then what they are going through now; tags fill what is left.
     lines = _prefix(compact_facts(store), budget * 4 // 10)
     lines += _prefix(recent, budget * 4 // 10)
     used = sum(len(line) for line in lines)

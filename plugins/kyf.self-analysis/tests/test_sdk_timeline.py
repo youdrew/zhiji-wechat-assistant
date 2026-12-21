@@ -1,7 +1,6 @@
-"""kyf_plugin.timeline: the timeline functions 自我剖析 shares with 知己分析 (added 2026-11-07).
+"""Local analysis and conversation utilities.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-"""
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 import datetime
 import json
 import sqlite3

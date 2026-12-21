@@ -1,26 +1,7 @@
-"""Shared 性格分析 / 三观分析 dimensions for 自我剖析 and 知己分析 (added 2026-10-25).
+"""Local analysis and conversation utilities.
 
-Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
+Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0"""
 
-Each dimension is two-ended; a piece of chat evidence leans to one end (or both). The
-chart position is computed from those leans, never asked from the model as a score.
-Sources: Big Five (Goldberg 1990; Peters, Cerf & Matz 2024 OSF preprint
-10.31219/osf.io/apc5g for text inference), adult attachment anxiety × avoidance
-(Fraley, Waller & Brennan 2000; Bartholomew & Horowitz 1991), progressive—conservative
-(Pan & Xu 2018) and ideological extremity (van Prooijen & Krouwel 2019), the political
-compass's economic left—right and libertarian—authoritarian axes, Schwartz's
-higher-order values (1992), moral foundations (Graham et al. 2013; Atari et al. 2023).
-``plugin-sdk/web/persona-charts.js`` mirrors this catalog.
-
-``EXTENDED_DIMENSIONS`` and ``TYPE_DIMENSIONS`` (added 2026-10-27) are the 知己分析
-extension: cognition and motivation, expression and thinking, rejection sensitivity,
-the scope of moral concern, time perspective and the type dimensions (humour styles,
-conflict handling). They stay out of ``DIMENSIONS`` until the user decides whether
-自我剖析 adopts them too, so the shared catalog and its prompts do not change under
-the self-analysis workflow. ``SOURCES`` keeps one APA-style citation list per key.
-"""
-
-# key, label, low end, high end, what a piece of chat evidence must show
 DIMENSIONS = (
     ("big5_o", "开放性", "低", "高", "对新想法、新体验、抽象或艺术话题的好奇（高），或偏好熟悉、具体、常规（低）"),
     ("big5_c", "尽责性", "低", "高", "守时、有计划、按约完成、有条理（高），或随性、拖延、临时变动（低）"),
@@ -48,20 +29,24 @@ POLES = {key: (low, high) for key, _label, low, high, _cue in DIMENSIONS}
 GROUPS = {"personality": KEYS[:7], "values": KEYS[7:]}
 ATTACHMENT_TYPES = ("安全型", "焦虑型", "回避型", "恐惧回避型", "焦虑回避型", "混乱型")
 POLITICAL_SELF = ("进步", "保守", "中间")
-# Fewer than this many leaning items keep the point near the middle.
 SHRINK = 2
 
 
-def cue_lines():
+def cue_lines(dimensions=DIMENSIONS):
     """One prompt line per dimension: key, ends and what counts as evidence."""
-    return "".join("- %s %s（%s—%s）：%s\n" % (key, label, low, high, cue) for key, label, low, high, cue in DIMENSIONS)
+    return "".join("- %s %s（%s—%s）：%s\n" % (key, label, low, high, cue) for key, label, low, high, cue in dimensions)
 
 
-def compact_cues():
+def type_cue_lines():
+    return "".join("- %s %s（类型：%s）：%s\n" % (key, label, "、".join(types), cue)
+                   for key, label, types, cue in TYPE_DIMENSIONS)
+
+
+def compact_cues(dimensions=DIMENSIONS, detailed=False):
     """The same catalog in one line, for prompts that extract several domains at once."""
     groups = {}
-    for key, label, low, high, _cue in DIMENSIONS:
-        groups.setdefault((low, high), []).append(key + ("" if low in label else label))
+    for key, label, low, high, _cue in dimensions:
+        groups.setdefault((low, high), []).append(key + ("" if low in label else label) if detailed and not key.startswith("facet_") else key)
     return "；".join(" ".join(keys) + "(%s/%s)" % ends for ends, keys in groups.items()) + \
         "。pol_ext看谈公共议题是否非黑即白、贬斥异见，moral_*看评判对错诉诸的理由。"
 
@@ -96,12 +81,6 @@ def political_self(text):
     return None
 
 
-# -- 知己分析 extension (2026-10-27) ----------------------------------------------------------------
-# Same two-ended mechanism as DIMENSIONS; the cue states the boundary against the
-# existing dimension it is most easily confused with, so one piece of evidence is
-# never counted twice. Type dimensions below carry a fixed value vocabulary instead
-# of two ends: every matching piece of evidence names one type, and a dominant type
-# is only claimed from at least three same-type items spanning different dates.
 EXTENDED_DIMENSIONS = (
     ("cog_need", "认知需求", "低", "高", "愿意深究原理、琢磨复杂问题、享受想明白的过程（高），或满足于现成结论、懒得细想（低）"),
     ("cog_close", "认知闭合", "低", "高", "看日常信息处理：急着定论、受不了悬而未决（高），或愿意多等新信息再下结论（低）；公共议题表态看 pol_ext"),
@@ -116,22 +95,76 @@ EXTENDED_DIMENSIONS = (
     ("time_focus", "时间焦点", "当下", "未来", "安排生活的时间指向：做长期打算、为以后铺垫（未来），或活在当下、临到头再说（当下）"),
     ("time_past", "过去态度", "消极", "积极", "谈起过去的方式：后悔、怨怼、不愿提（消极），或怀念、感恩、坦然（积极）"),
     ("val_enh", "自我提升—自我超越", "自我提升", "自我超越", "人生追求的方向：看重成就、影响力、财富与享受（自我提升），或看重内心成长、意义与对亲近之人的责任（自我超越）；val_self 看人我之间的利害取舍，此维看自己的人生目标"),
+    ("er_reappraise", "认知重评", "少用", "多用", "面对压力或挫折时换个角度重新理解事件；只记明确的重评过程，不把积极结果或强行乐观算作重评"),
+    ("er_suppress", "表达抑制", "少用", "多用", "已有情绪体验时压住外在表达、不让人看出感受；不把平静、少发言或没有情绪当成抑制，也不作好坏评价"),
+    ("need_auto_sat", "自主需要满足", "低", "高", "感到自己能选择并认同行动，而非只能被迫；只看明确体验或反复表达，不由独立行为反推"),
+    ("need_auto_frus", "自主需要受挫", "低", "高", "感到被强迫、被控制、不能做自己或不认同当前行动；与自主不足分开记录"),
+    ("need_comp_sat", "胜任需要满足", "低", "高", "感到自己有能力、能学会、能完成任务或应对挑战；不只按一次成功推断"),
+    ("need_comp_frus", "胜任需要受挫", "低", "高", "感到无能、失败、学不会或无法应对；与单纯缺少成功体验分开记录"),
+    ("need_rel_sat", "关系需要满足", "低", "高", "感到被理解、被关心、被接纳和有归属感；只看本人对关系的体验"),
+    ("need_rel_frus", "关系需要受挫", "低", "高", "感到被排斥、被忽视、孤独或不被重要的人理解；与偶尔独处分开记录"),
+    ("ppr_understand", "被理解感", "低", "高", "在这段具体关系中，对方是否理解自己的偏好、处境、想法和感受；必须标明关系与时期"),
+    ("ppr_validate", "被认可感", "低", "高", "在这段具体关系中，自己的内在特点、选择和边界是否被尊重与接纳；必须标明关系与时期"),
+    ("ppr_care", "被关心感", "低", "高", "在这段具体关系中，对方是否关心自己的需要、情绪和实际处境；必须标明关系与时期"),
+    ("cap_ac", "主动建设性回应", "少用", "多用", "别人分享好消息时主动表现出兴趣、追问细节、分享兴奋；不把客套恭喜或被动回复算主动建设"),
+    ("attrib_internal", "归因内部性", "外部", "内部", "对具体成败事件把原因归于自己、能力、努力或选择，还是归于他人、运气或环境；按事件记录，不推成全局人格"),
+    ("attrib_stable", "归因稳定性", "暂时", "稳定", "对具体成败事件把原因看成长期不变，还是暂时可变；按事件记录，不把事件的客观持续时间误当主观归因"),
+    ("attrib_global", "归因整体性", "局部", "整体", "对具体成败事件把原因看成只影响一方面，还是扩展到生活整体；按事件记录"),
+    ("narr_agency", "叙事自主性", "弱", "强", "讲述经历时强调自己选择、行动、影响和克服困难的能力，还是强调被环境推着走；只分析本人叙述方式"),
+    ("narr_communion", "叙事联结性", "弱", "强", "讲述经历时强调关系、亲密、归属、关爱或共同目标，还是缺少这些联结主题；不按社交多少推断"),
+    ("narr_redemption", "救赎式叙事", "弱", "强", "讲述从负面经历走向成长、意义、修复或积极转变的完整过程；只记录明确叙述，不替当事人补出成长"),
+    ("narr_contamination", "污染式叙事", "弱", "强", "讲述从良好走向恶化、失落、失控或遗憾收场的完整过程；只记录明确叙述，不作心理健康评价"),
+    ("ipc_agency", "互动主导性", "顺从", "主导", "具体互动中主导话题、决定方向、坚持立场，还是跟随、退让或让对方决定；按关系与情境记录"),
+    ("ipc_communion", "互动亲和性", "冷淡", "温暖", "具体互动中温和、关心、接纳与合作，还是疏远、敌视、冷漠或攻击；按关系与情境记录"),
 )
-# key, label, the fixed value vocabulary, what a piece of evidence must show
 TYPE_DIMENSIONS = (
     ("humor", "幽默风格", ("亲和型", "自强型", "攻击型", "自嘲型"),
      "对方怎么开玩笑：拉近距离、一起乐（亲和型），用幽默化解自己的处境（自强型），讽刺或贬损他人（攻击型），拿自己开涮、贬低自己（自嘲型）；value 写类型名，note 概括原话的用法"),
     ("conflict", "冲突处理", ("竞争", "合作", "妥协", "回避", "迁就"),
      "真实分歧或冲突中的做法：坚持己见、施加压力（竞争），摆事实、共同解决（合作），各让一步（妥协），岔开或拖着不谈（回避），优先顺从对方（迁就）；只记真实分歧，玩笑和斗嘴不算"),
 )
+FACET_DIMENSIONS = (
+    ("facet_imagination", "想象力", "低", "高", "大五开放性细分：主动想象、构想新画面或新可能"),
+    ("facet_art", "艺术兴趣", "低", "高", "大五开放性细分：对艺术、审美、音乐、文学或设计的兴趣与欣赏"),
+    ("facet_feeling", "情绪体验", "低", "高", "大五开放性细分：关注并细腻体验自己的情绪，不把情绪起伏算进来"),
+    ("facet_adventure", "冒险尝试", "低", "高", "大五开放性细分：愿意尝试新活动、新环境和新做法"),
+    ("facet_intellect", "智识兴趣", "低", "高", "大五开放性细分：喜欢抽象思考、概念、理论和智识讨论"),
+    ("facet_liberal", "价值开放", "低", "高", "大五开放性细分：愿意重新审视传统规则与既有做法，只按明确观点"),
+    ("facet_efficacy", "自我效能", "低", "高", "大五尽责性细分：相信自己能完成事务并应对挑战"),
+    ("facet_order", "条理秩序", "低", "高", "大五尽责性细分：物品、时间和任务安排是否有条理"),
+    ("facet_duty", "责任担当", "低", "高", "大五尽责性细分：履行责任、遵守约定、认真完成该做的事"),
+    ("facet_achieve", "成就追求", "低", "高", "大五尽责性细分：主动设定并追求目标、进步与成就"),
+    ("facet_discipline", "自律坚持", "低", "高", "大五尽责性细分：抵抗分心、按计划和习惯持续行动"),
+    ("facet_caution", "谨慎周全", "低", "高", "大五尽责性细分：行动前考虑后果、核对细节和风险"),
+    ("facet_friendly", "友善待人", "低", "高", "大五外向性细分：主动友好、热情、让人感到容易接近"),
+    ("facet_gregarious", "社交偏好", "低", "高", "大五外向性细分：喜欢并主动寻求人群和社交活动，不把被迫社交算入"),
+    ("facet_assertive", "表达主张", "低", "高", "大五外向性细分：敢于表达立场、提出要求和影响对话方向"),
+    ("facet_activity", "活动精力", "低", "高", "大五外向性细分：行动节奏快、精力充沛、同时推进多件事"),
+    ("facet_excitement", "刺激寻求", "低", "高", "大五外向性细分：喜欢兴奋、热闹、刺激和强烈体验"),
+    ("facet_cheerful", "愉悦热情", "低", "高", "大五外向性细分：经常表现愉快、热情和积极情绪，不把积极结果算入"),
+    ("facet_trust", "信任他人", "低", "高", "大五宜人性细分：默认他人真诚可靠、愿意给予信任，保持具体情境"),
+    ("facet_morality", "正直守规", "低", "高", "大五宜人性细分：坦诚、守规矩、不欺骗或利用他人"),
+    ("facet_altruism", "利他助人", "低", "高", "大五宜人性细分：主动关心并帮助有需要的人"),
+    ("facet_cooperate", "合作体谅", "低", "高", "大五宜人性细分：愿意合作、换位思考、避免与人对抗"),
+    ("facet_modesty", "谦逊低调", "低", "高", "大五宜人性细分：不夸大自己、不追求特权或成为中心"),
+    ("facet_sympathy", "同情关怀", "低", "高", "大五宜人性细分：对他人的痛苦、困境和感受产生同情与关怀"),
+    ("facet_anxiety", "焦虑担忧", "低", "高", "大五情绪性细分：容易担心、紧张、预想坏结果；与客观风险分开"),
+    ("facet_anger", "易怒激动", "低", "高", "大五情绪性细分：容易被惹恼、发怒或情绪激动，不把一次争执定型"),
+    ("facet_depress", "低落倾向", "低", "高", "大五情绪性细分：容易情绪低落、沮丧或缺少兴致，不作临床诊断"),
+    ("facet_selfcon", "社交拘谨", "低", "高", "大五情绪性细分：在社交中容易尴尬、不自在或担心被评价"),
+    ("facet_impulse", "冲动放纵", "低", "高", "大五情绪性细分：难以抵抗即时欲望、冲动或过度享受"),
+    ("facet_vulnerable", "压力脆弱", "低", "高", "大五情绪性细分：压力下容易慌乱、崩溃或难以应对"),
+)
 EXTENDED_KEYS = tuple(key for key, *_rest in EXTENDED_DIMENSIONS)
 TYPE_KEYS = tuple(key for key, *_rest in TYPE_DIMENSIONS)
+FACET_KEYS = tuple(key for key, *_rest in FACET_DIMENSIONS)
 TYPES = {key: types for key, _label, types, _cue in TYPE_DIMENSIONS}
 EXTENDED_POLES = {key: (low, high) for key, _label, low, high, _cue in EXTENDED_DIMENSIONS}
-ALL_POLES = {**POLES, **EXTENDED_POLES}
+FACET_POLES = {key: (low, high) for key, _label, low, high, _cue in FACET_DIMENSIONS}
+ALL_POLES = {**POLES, **EXTENDED_POLES, **FACET_POLES}
+SELF_DIMENSIONS = DIMENSIONS + EXTENDED_DIMENSIONS + FACET_DIMENSIONS
+SELF_KEYS = tuple(key for key, *_rest in SELF_DIMENSIONS)
 
-# One APA short-form citation list per key; the page shows them under each card's
-# “理论依据” and the method notes group them by family.
 _GOLD = "Goldberg (1990) JPSP, 59, 1216–1229"
 _PETERS = "Peters, Cerf & Matz (2024) OSF 预印本, 10.31219/osf.io/apc5g"
 _BIG5 = (_GOLD, _PETERS)
@@ -170,4 +203,26 @@ SOURCES = {
     "humor": ("Martin et al. (2003) Journal of Research in Personality, 37, 48–75",),
     "conflict": ("Thomas & Kilmann (1974) Thomas-Kilmann Conflict MODE Instrument. Xicom",
                  "Rahim (1983) Academy of Management Journal, 26, 436–448"),
+    "er_reappraise": ("Gross & John (2003) JPSP, 84, 348–362",),
+    "er_suppress": ("Gross & John (2003) JPSP, 84, 348–362", "Ford & Mauss (2015) Current Opinion in Psychology, 3, 1–5"),
+    "need_auto_sat": ("Chen et al. (2015) Motivation and Emotion, 39, 216–236",),
+    "need_auto_frus": ("Chen et al. (2015) Motivation and Emotion, 39, 216–236",),
+    "need_comp_sat": ("Chen et al. (2015) Motivation and Emotion, 39, 216–236",),
+    "need_comp_frus": ("Chen et al. (2015) Motivation and Emotion, 39, 216–236",),
+    "need_rel_sat": ("Chen et al. (2015) Motivation and Emotion, 39, 216–236",),
+    "need_rel_frus": ("Chen et al. (2015) Motivation and Emotion, 39, 216–236",),
+    "ppr_understand": ("Reis et al. (2017) The Sourcebook of Listening Research, 516–521", "Zhou et al. (2022) BMC Psychology, 10, 155"),
+    "ppr_validate": ("Reis et al. (2017) The Sourcebook of Listening Research, 516–521", "Zhou et al. (2022) BMC Psychology, 10, 155"),
+    "ppr_care": ("Reis et al. (2017) The Sourcebook of Listening Research, 516–521", "Zhou et al. (2022) BMC Psychology, 10, 155"),
+    "cap_ac": ("Gable et al. (2004) JPSP, 87, 228–245",),
+    "attrib_internal": ("Peterson & Seligman (1984) Psychological Review, 91, 347–374",),
+    "attrib_stable": ("Peterson & Seligman (1984) Psychological Review, 91, 347–374",),
+    "attrib_global": ("Peterson & Seligman (1984) Psychological Review, 91, 347–374",),
+    "narr_agency": ("McAdams & McLean (2013) Current Directions in Psychological Science, 22, 233–238",),
+    "narr_communion": ("McAdams & McLean (2013) Current Directions in Psychological Science, 22, 233–238",),
+    "narr_redemption": ("McAdams & McLean (2013) Current Directions in Psychological Science, 22, 233–238",),
+    "narr_contamination": ("McAdams & McLean (2013) Current Directions in Psychological Science, 22, 233–238",),
+    "ipc_agency": ("Markey & Markey (2009) Assessment, 16, 352–361",),
+    "ipc_communion": ("Markey & Markey (2009) Assessment, 16, 352–361",),
 }
+SOURCES.update({key: ("Goldberg (1999) Personality Psychology in Europe, 7, 7–28",) for key in FACET_KEYS})

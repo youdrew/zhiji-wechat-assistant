@@ -1,6 +1,6 @@
 "use strict";
 // Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
-// An isolated local viewer: no preload, external locations, or message body rendering.
+// An isolated local viewer: no external locations or message body rendering; the desktop preload only drags.
 (function () {
   const image = document.getElementById("previewImage"), viewport = document.getElementById("imageViewport");
   const canvas = document.getElementById("imageCanvas"), status = document.getElementById("imageStatus");
@@ -63,6 +63,14 @@
     fit();
   });
   image.addEventListener("error", () => { if (image.getAttribute("src")) failure("图片暂不可用"); });
+  // Added 2026-12-14: dragging the image out hands the original file to the drop target (desktop app only).
+  const host = window.imageViewerHost;
+  let dragging = false;
+  image.addEventListener("dragstart", event => {
+    event.preventDefault();
+    if (loaded && host) { dragging = true; host.startDrag(); }
+  });
+  window.addEventListener("pointerup", () => { if (dragging) { dragging = false; host?.releaseDrag(); } });
   window.addEventListener("resize", () => { if (fitting) fit(); else if (loaded) paint(scale); });
   window.addEventListener("keydown", event => {
     if (event.key === "Escape") { event.preventDefault(); window.close(); }

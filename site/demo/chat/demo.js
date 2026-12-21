@@ -316,11 +316,26 @@ analysisToggle.addEventListener('click', () => {
   state.expanded = state.enabled;
   renderAnalysis();
 });
-byId('session-search').addEventListener('input', event => {
-  const query = event.target.value.trim();
-  sessionButtons.forEach((button, index) => { button.hidden = !conversations[index].name.includes(query); });
+const groups = document.querySelectorAll('[data-group]');
+let group = 'all';
+states[1].handled = true;
+const compact = window.matchMedia('(max-width: 780px)');
+compact.addEventListener('change', filterSessions);
+function filterSessions() {
+  const query = byId('session-search').value.trim();
+  sessionButtons.forEach((button, index) => {
+    const chat = conversations[index];
+    const matches = compact.matches || group === 'all' || (group === 'pending' ? !chat.messages.at(-1).self && !states[index].handled : index !== 2);
+    button.hidden = !matches || !chat.name.includes(query);
+  });
   byId('session-empty').hidden = sessionButtons.some(button => !button.hidden);
-});
+}
+groups.forEach(button => button.addEventListener('click', () => {
+  group = button.dataset.group;
+  groups.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+  filterSessions();
+}));
+byId('session-search').addEventListener('input', filterSessions);
 byId('draft-clear').addEventListener('click', () => {
   currentState().draft = '';
   renderDraft();

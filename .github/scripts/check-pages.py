@@ -16,7 +16,7 @@ SITE = ROOT / 'site'
 DEMO_FILES = {
     'chat': {'index.html', 'demo.css', 'demo.js', 'message-analysis.css', 'advisor-panel.css'},
     'friend': {'index.html', 'styles.css', 'renderer.js', 'demo.js', 'analysis-fixtures.js'},
-    'self': {'index.html', 'demo.css', 'demo-host.js', 'demo-data.js', 'page.css', 'page.js',
+    'self': {'index.html', 'demo.css', 'demo-host.js', 'demo-data.js', 'page.css', 'page.js', 'timeline.js',
              'persona-charts.css', 'persona-charts.js'},
     'extensions': {'index.html', 'core-ui.css', 'plugin-settings.css', 'settings-window.css',
                    'plugin-settings.js', 'plugin-configuration.js', 'plugin-fixtures.js',

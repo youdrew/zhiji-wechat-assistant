@@ -445,6 +445,7 @@
   }
   function paintAll() { keepPosition(() => { for (const [id, ref] of refs) paintRound(id, ref); }); paintToggle(); }
   function reset() {
+    deferredList = null;
     epoch++; serial++; copySerial++; clearTimeout(timer); timer = null; controller?.abort(); controller = null;
     clearTimeout(draftTimer); draftTimer = null; draftConfirm = "";
     scope = null; analysisEnabled = false; suggestionsEnabled = false; ready = false; saving = false; posting = false; error = ""; opened = ""; queuedRefresh = false; generationTarget = "";
@@ -453,9 +454,13 @@
     rounds = new Map(); latest = ""; collapsed = new Set(); plans = new Map();
     deferred = [];
   }
+  let deferredList = null;
   function start(next) {
     scope = next;
     for (const [message, item] of deferred.splice(0)) if (scope && item.isConnected) attach(message, item);
+    const list = deferredList;
+    deferredList = null;
+    if (scope && list) sync(list);
     paintToggle(); if (scope) void refresh();
   }
   function setScope(account, user, isGroup = false) {
@@ -498,7 +503,7 @@
     return [result, run.length ? run.at(-1) : ""];
   }
   function sync(next) {
-    if (!scope) return;
+    if (!scope) { if (requested) deferredList = next; return; }
     const selected = new Map(next.filter(message => message.side === "other" && message.kind !== "system").map(message => [String(message.id), message]));
     const [nextRounds, nextLatest] = roundsOf(next);
     const changed = [...nextRounds.keys()].join("\0") !== [...rounds.keys()].join("\0");
