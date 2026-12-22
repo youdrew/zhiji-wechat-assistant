@@ -1,3 +1,20 @@
+// The sandbox accepts only theme selection from the page that embedded it.
+'use strict';
+(() => {
+  function paint(theme) {
+    const light = theme === 'light';
+    document.documentElement.dataset.theme = theme;
+    document.body.classList.toggle('theme-light',light);
+    document.body.dataset.theme=theme;
+    document.querySelector('.advisor-frame-body')?.classList.toggle('theme-light',light);
+  }
+  paint(matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  window.addEventListener('message',event=>{
+    if(event.source !== window.parent || event.data?.type !== 'zhiji-demo-theme')return;
+    if(['dark','light'].includes(event.data.theme))paint(event.data.theme);
+  });
+})();
+
 "use strict";
 // Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
 // In-memory fixture adapter for the desktop renderer. All data below is fictional.
@@ -287,7 +304,7 @@
 
   const settings = { unit: "month", metric: "overview", log: false, zoom: {} };
   window.kyfHost = Object.freeze({
-    context: () => ({ name: "林沐", restricted: selected === "timeline", theme: "light" }),
+    context: () => ({ name: "林沐", restricted: selected === "timeline", get theme() { return document.documentElement.dataset.theme || "dark"; } }),
     async rpc(method, params) {
       switch (method) {
         case "page.timeline": return { events: timelineEvents, periods: [], tracks: [], version: 1 };

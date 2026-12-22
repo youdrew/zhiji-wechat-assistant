@@ -28,3 +28,8 @@ button:focus-visible { outline: 2px solid var(--color-green); outline-offset: 2p
   .model-source-panel { padding: 12px; }
   .demo-title { padding-inline: 12px; }
 }
+
+html, body { color-scheme: dark; }
+html.settings-window body:not(.theme-light) { background: #1b1b1b; }
+
+html[data-theme="light"],html[data-theme="light"] body { color-scheme: light; }
