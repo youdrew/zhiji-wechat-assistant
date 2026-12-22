@@ -25,11 +25,11 @@ html.settings-window .settings-tab-btn { min-height: 40px; box-sizing: border-bo
 html.settings-window .settings-title { font-size: 20px; padding-bottom: 18px; }
 @media (max-width: 720px) {
   html.settings-window .settings-sidebar { flex-basis: 128px; }
-  html.settings-window .settings-tab-btn { padding: 10px 12px; }
+  html.settings-window .settings-tab-btn { padding: 10px var(--zj-space-md); }
   html.settings-window .settings-content { padding: 24px 20px 32px; }
 }
 @media (max-width: 520px) {
   html.settings-window .settings-sidebar { flex-basis: 108px; }
-  html.settings-window .settings-tab-btn { padding: 10px 8px; gap: 6px; }
+  html.settings-window .settings-tab-btn { padding: 10px var(--zj-space-sm); gap: 6px; }
   html.settings-window .settings-content { padding: 20px 14px 28px; }
 }

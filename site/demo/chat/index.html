@@ -6,85 +6,76 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>读懂聊天 · 知己演示</title>
-  <link rel="stylesheet" href="message-analysis.css?v=community-2.4">
-  <link rel="stylesheet" href="advisor-panel.css?v=community-2.4">
-  <link rel="stylesheet" href="demo.css?v=community-2.4">
-  <script src="demo.js?v=community-2.4" defer></script>
+  <link rel="stylesheet" href="message-analysis.css?v=native-2">
+  <link rel="stylesheet" href="advisor-panel.css?v=native-2">
+  <link rel="stylesheet" href="demo.css?v=native-2">
+  <script src="demo.js?v=native-2" defer></script>
 </head>
-<body class="theme-light">
-  <div class="demo-window">
-    <header class="demo-title">
-      <span class="app-mark" aria-hidden="true">知</span>
-      <strong>知己微信助手</strong>
-      <span class="demo-badge">演示数据 · 全部虚构</span>
-    </header>
-
-    <div class="demo-content">
-      <aside class="nav-rail" aria-hidden="true">
-        <span class="rail-avatar">知</span>
-        <svg class="rail-chat" viewBox="0 0 24 24"><path d="M4 4h16v12H9l-5 4V4Z"/></svg>
-        <svg viewBox="0 0 24 24"><path d="M8 9a4 4 0 1 0 8 0 4 4 0 0 0-8 0Zm-3 11a7 7 0 0 1 14 0"/></svg>
-      </aside>
-      <aside class="session-pane" aria-label="演示会话">
-        <div class="search-header"><label class="search-box">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg>
-          <input id="session-search" type="search" aria-label="搜索演示好友" placeholder="搜索">
-        </label></div>
-        <div class="demo-groups" role="group" aria-label="会话分组">
-          <button type="button" aria-pressed="true" data-group="all">全部</button>
-          <button type="button" aria-pressed="false" data-group="pending">待我回复</button>
-          <button type="button" aria-pressed="false" data-group="friends">好友</button>
+<body>
+  <div class="app-window">
+    <aside class="nav-rail" aria-label="应用导航">
+      <div class="user-avatar-wrap"><span class="self-avatar-fallback avatar-fallback">周</span></div>
+      <div class="nav-icons-main">
+        <button type="button" class="nav-item active" id="go-chat" title="聊天" aria-label="聊天"><svg viewBox="0 0 24 24">
+          <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/>
+        </svg></button>
+        <button type="button" class="nav-item" id="go-advisor" title="聊天助手" aria-label="聊天助手"><svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.65" d="M12 3v4M4 11H1m22 0h-3M4 7h16v12H4zM9 11v3m6-3v3m-6 2h6"/></svg></button>
+        <button type="button" class="nav-item" data-open="extensions" title="扩展功能" aria-label="扩展功能"><svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg></button>
+        <button type="button" class="nav-item" data-open="self" title="自我剖析" aria-label="自我剖析"><svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M3 15v-4a9 9 0 0 1 18 0M6 18v-7a6 6 0 1 1 12 0v5M9 20v-9a3 3 0 0 1 6 0v5l2 4m-5-9v4q0 4 2 7"/></svg></button>
+      </div>
+      <div class="nav-icons-bottom"><button type="button" class="nav-item" data-open="extensions" title="设置" aria-label="设置"><svg viewBox="0 0 24 24">
+          <path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z"/>
+        </svg></button></div>
+    </aside>
+    <aside class="session-pane" aria-label="会话">
+      <div class="search-header">
+        <label class="search-box"><svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6"/></svg><input type="search" id="session-search" aria-label="搜索演示好友" placeholder="搜索"></label>
+        <div class="categories">
+          <button type="button" id="btnSessionCategory" aria-label="会话分类" aria-controls="categories" aria-expanded="false"><span>全部</span><svg width="10" height="10" viewBox="0 0 10 10"><path fill="none" stroke="currentColor" d="m1 3 4 4 4-4"/></svg></button>
+          <div id="categories" role="group" aria-label="会话分组" hidden><button data-group="all" aria-pressed="true">全部</button><button data-group="pending" aria-pressed="false">待我回复</button><button data-group="friends" aria-pressed="false">好友</button></div>
         </div>
-        <div id="session-list" role="group" aria-label="选择演示好友"></div>
-        <p id="session-empty" class="session-empty" hidden>没有找到这位演示好友</p>
-      </aside>
-
-      <main class="chat-pane">
-        <header class="chat-header">
-          <div class="chat-title-group">
-            <h1 id="chat-title">林沐</h1>
+        <button class="btn-add-chat" id="picker" aria-label="选择会话" title="选择会话">＋</button>
+      </div>
+      <div class="session-list" id="session-list" role="group" aria-label="演示会话"></div>
+      <p id="session-empty" hidden>未找到会话</p>
+    </aside>
+    <main class="chat-pane">
+      <header class="chat-header">
+        <h1 class="chat-title" id="chat-title">林沐</h1>
+        <div class="chat-header-actions">
+          <button class="chat-history-action" id="open-friend" data-open="friend">知己分析</button>
+          <button class="chat-history-action" id="history">聊天记录</button>
+        </div>
+      </header>
+      <section class="chat-main-area">
+        <div class="chat-messages" id="messages" aria-label="聊天消息" tabindex="0"></div>
+      </section>
+      <footer class="chat-input-pane">
+        <div class="input-textarea-wrap">
+          <textarea class="chat-textarea" id="draft" aria-label="聊天草稿" maxlength="2000" placeholder="草稿按账号和好友分别保留；Enter 复制"></textarea>
+        </div>
+        <div class="input-bottom-bar">
+          <div class="toolbar-left">
+            <button class="tool-btn" id="emoji" aria-label="表情" aria-expanded="false" aria-controls="emoji-menu"><svg viewBox="0 0 24 24"><path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm3.5-9c.83 0 1.5-.67 1.5-1.5S16.33 8 15.5 8 14 8.67 14 9.5s.67 1.5 1.5 1.5zm-7 0c.83 0 1.5-.67 1.5-1.5S9.33 8 8.5 8 7 8.67 7 9.5 7.67 11 8.5 11zm3.5 6.5c2.33 0 4.31-1.46 5.11-3.5H6.89c.8 2.04 2.78 3.5 5.11 3.5z"/></svg></button>
+            <button class="toolbar-text-btn" id="assistant-toggle" aria-controls="assistant" aria-expanded="false">聊天助手</button>
+            <button class="toolbar-text-btn message-analysis-toggle active" id="analysis-toggle" role="switch" aria-checked="true">分析</button>
+            <button class="toolbar-text-btn message-analysis-toggle active" id="suggestions-toggle" role="switch" aria-checked="true">建议</button>
+            <button class="toolbar-text-btn" id="draft-clear" hidden>清空</button>
           </div>
-          <span id="chat-topic" class="chat-topic">周末散步</span>
-        </header>
-
-        <div id="workspace" class="workspace">
-          <section class="chat-main" aria-label="好友聊天">
-            <div class="chat-messages" aria-label="聊天消息与分析" tabindex="0">
-              <div id="messages"></div>
-              <section id="analysis-panel" class="message-analysis-body" aria-labelledby="analysis-title">
-                <h2 id="analysis-title">本轮解读</h2>
-                <p id="analysis-text" class="message-analysis-paragraph"></p>
-                <details class="message-analysis-details">
-                  <summary>参考聊天原文</summary>
-                  <div id="analysis-source" class="message-analysis-evidence"></div>
-                </details>
-                <h3>回复建议</h3>
-                <div id="suggestion-tabs" class="suggestion-tabs" role="group" aria-label="回复方案"></div>
-                <div id="suggestions" class="message-analysis-candidates"></div>
-              </section>
-            </div>
-            <footer class="chat-composer">
-              <label class="sr-only" for="draft">演示草稿</label>
-              <textarea id="draft" rows="2" readonly placeholder="选中的建议会显示在这里"></textarea>
-              <div class="composer-tools">
-                <button id="assistant-toggle" class="tool-button" type="button" aria-controls="assistant" aria-expanded="false">
-                  聊天助手
-                </button>
-                            <button id="analysis-toggle" class="tool-button" type="button" role="switch" aria-checked="true">
-              分析与建议
-            </button>
-                <p id="draft-status" role="status">点击一条建议试填草稿</p>
-                <button id="draft-clear" class="tool-button" type="button">清空草稿</button>
-              </div>
-            </footer>
-          </section>
-
+          <span id="draft-status" role="status">演示数据 · 全部虚构</span>
         </div>
-      </main>
-    </div>
+        <div id="emoji-menu" aria-label="表情" hidden></div>
+      </footer>
+    </main>
   </div>
+  <dialog class="finder" id="finder" aria-labelledby="finder-title">
+    <header><h2 id="finder-title">聊天记录</h2><button id="close-finder" aria-label="关闭">×</button></header>
+    <input id="find-text" type="search" placeholder="搜索" aria-label="搜索" autofocus>
+    <div id="results"></div>
+  </dialog>
+
   <dialog id="assistant" class="assistant-window" aria-labelledby="assistant-title">
-    <section class="advisor-frame-body theme-light">
+    <section class="advisor-frame-body">
       <header class="advisor-frame-top">
         <div class="advisor-heading">
           <h2 id="assistant-title" class="advisor-session-title">聊聊和林沐的周末安排</h2>

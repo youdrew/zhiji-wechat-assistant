@@ -1,3 +1,20 @@
+// The sandbox accepts only theme selection from the page that embedded it.
+'use strict';
+(() => {
+  function paint(theme) {
+    const light = theme === 'light';
+    document.documentElement.dataset.theme = theme;
+    document.body.classList.toggle('theme-light',light);
+    document.body.dataset.theme=theme;
+    document.querySelector('.advisor-frame-body')?.classList.toggle('theme-light',light);
+  }
+  paint(matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  window.addEventListener('message',event=>{
+    if(event.source !== window.parent || event.data?.type !== 'zhiji-demo-theme')return;
+    if(['dark','light'].includes(event.data.theme))paint(event.data.theme);
+  });
+})();
+
 // Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
 'use strict';
 

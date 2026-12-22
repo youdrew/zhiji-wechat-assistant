@@ -1,3 +1,20 @@
+// The sandbox accepts only theme selection from the page that embedded it.
+'use strict';
+(() => {
+  function paint(theme) {
+    const light = theme === 'light';
+    document.documentElement.dataset.theme = theme;
+    document.body.classList.toggle('theme-light',light);
+    document.body.dataset.theme=theme;
+    document.querySelector('.advisor-frame-body')?.classList.toggle('theme-light',light);
+  }
+  paint(matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  window.addEventListener('message',event=>{
+    if(event.source !== window.parent || event.data?.type !== 'zhiji-demo-theme')return;
+    if(['dark','light'].includes(event.data.theme))paint(event.data.theme);
+  });
+})();
+
 // Copyright 2026 Know Your Friends contributors. SPDX-License-Identifier: Apache-2.0
 'use strict';
 
@@ -117,119 +134,134 @@ const conversations = [
   },
 ];
 
-const byId = id => document.getElementById(id);
-const sessionList = byId('session-list');
-const messages = byId('messages');
-const analysisToggle = byId('analysis-toggle');
-const analysisPanel = byId('analysis-panel');
-const sourceDetails = analysisPanel.querySelector('details');
-const assistantToggle = byId('assistant-toggle');
-const assistant = byId('assistant');
-const assistantLog = byId('assistant-log');
-const assistantQuestions = byId('assistant-questions');
-const assistantPrompt = byId('assistant-prompt');
-const draft = byId('draft');
-const draftStatus = byId('draft-status');
-const states = conversations.map(conversation => ({
-  enabled: true, expanded: true, analysis: conversation.analyses.length - 1,
-  draft: '', question: 0, plan: 0, turns: [],
+// Additional fictional contacts fill the desktop list without using any account data.
+for (const [name,time,topic,ask,answer,follow,gist,replies] of [
+  ['小满','12:16','日出','上次海边看日出的照片洗出来了。','有我穿蓝外套那张吗？','有呀，下次一起去看日出，我把照片带给你。','小满想再约一次日出。',['好呀，我来查日出时间！','下个周末你有空吗？','太好了，照片先帮我收着。']],
+  ['方远','昨天','烘焙','我最近在学做面包。','你最喜欢做什么口味？','海盐卷！周末打算试试，你来尝尝吗？','方远想邀请你试吃新做的海盐卷。',['想吃，周六可以吗？','听起来好香！我带点咖啡。','这周不在，下次一定去。']],
+  ['叶子','周二','书单','上次说的科幻小说，你还记得书名吗？','记得，我刚发到读书群啦。','收到，谢谢！下个月读书会也来吧？','叶子邀请你一起参加读书会。',['好啊，定在哪天？','如果不出差我就来。','行，我把读书笔记带上。']],
+  ['陈一','周一','骑行','周末的骑行路线我整理出来了。','这次还去灯塔吗？','去，我们在海边书店碰面怎么样？','陈一在和你确认骑行集合点。',['好，书店门口见！','行，几点到方便？','我从北门过去，到了联系。']]
+]) {
+  conversations.push({name,time,topic,title:'和'+name+'聊'+topic,context:gist,
+    messages:[{time,text:ask},{self:true,text:answer},{text:follow}],
+    analyses:[{message:2,text:gist,sources:[0,2],suggestions:replies}],
+    questions:[{text:'对方想说什么？', answer:[gist]},{text:'可以怎么回？',answer:['先回应对方最后一句话。'],quote:replies[0]}]});
+}
+const byId=id=>document.getElementById(id);
+const messages=byId('messages'), sessionList=byId('session-list'), draft=byId('draft');
+const assistantToggle=byId('assistant-toggle'), assistant=byId('assistant'), assistantLog=byId('assistant-log');
+const assistantQuestions=byId('assistant-questions'), assistantPrompt=byId('assistant-prompt');
+const descriptions=['林沐在确认周六散步的安排。','苏禾负责买票，想请你选家餐厅。','周屿想请你帮忙看一下方案。','陈夏在确认哪些照片可以分享。'];
+const planLabels=[['确认时间','轻松回应','留点余地'],['商量晚餐','接下分工','确认安排'],['直接答应','约定时间','确认重点'],['选照片','表达感谢','说明偏好']];
+const states=conversations.map((c,i)=>({
+  analysis:true,suggestions:true,plan:0,collapsed:false,draft:'',question:0,turns:[],
+  unread: i===1 ? 2 : i===5 ? 1 : 0, pending:[0,2,5,7].includes(i)
 }));
-let active = 0;
-let analysisButtons = [];
-let analysisTargets = [];
-const current = () => conversations[active];
-const currentState = () => states[active];
-
-function node(tag, className, text) {
-  const result = document.createElement(tag);
-  if (className) result.className = className;
-  if (text) result.textContent = text;
-  return result;
+let active=0,group='all';
+const current=()=>conversations[active], currentState=()=>states[active];
+function node(tag,cls,text){
+  const n=document.createElement(tag);
+  if(cls)n.className=cls;if(text)n.textContent=text;
+  return n;
 }
-function action(className, label, onClick) {
-  const button = node('button', className, label);
-  button.type = 'button';
-  button.addEventListener('click', onClick);
-  return button;
+function action(cls,label,fn) {
+  const b=node('button',cls,label);b.type='button';b.addEventListener('click',fn);return b;
 }
-function avatar(letter) {
-  const result = node('span', 'avatar', letter);
-  result.setAttribute('aria-hidden', 'true');
-  return result;
+function avatar(letter,cls) {
+  const frame=node('span','avatar-frame '+cls);
+  frame.append(node('span','avatar-fallback',letter));frame.setAttribute('aria-hidden','true');return frame;
 }
-function renderDraft() {
-  draft.value = currentState().draft;
-  draftStatus.textContent = draft.value ? '已填入演示草稿' : '点击一条建议试填草稿';
-  byId('draft-clear').disabled = !draft.value;
+function feedback(label){
+  byId('draft-status').textContent=label;
+  clearTimeout(feedback.delay);
+  feedback.delay=setTimeout(()=>byId('draft-status').textContent='演示数据 · 全部虚构',2200);
 }
-function renderAnalysis() {
-  const state = currentState(), conversation = current(), result = conversation.analyses[state.analysis];
-  analysisToggle.setAttribute('aria-checked', String(state.enabled));
-  analysisPanel.hidden = !state.enabled || !state.expanded;
-  analysisButtons.forEach((button, index) => {
-    button.hidden = !state.enabled;
-    button.setAttribute('aria-expanded', String(state.enabled && state.expanded && state.analysis === index));
-    analysisTargets[index].parentElement.classList.toggle('analysis-selected', state.analysis === index);
+function renderDraft(){
+  draft.value=currentState().draft;
+  byId('draft-clear').hidden=!draft.value;
+}
+function useDraft(text){
+  currentState().draft=text;renderDraft();draft.focus();feedback('已放入草稿');
+}
+function roundBlock(item,latest){
+  const state=currentState(),chat=current();
+  const root=node('div','message-round');
+  const insight=node('div','message-round-insight');
+  const card=node('details','message-analysis-details message-round-card');
+  const summary=node('summary');
+  let count=1;
+  for(let j=item.message-1;j>=0&&!chat.messages[j].self;j--)count++;
+  summary.append(node('span','message-round-card-title','本轮解读 · '+count+' 条消息'),node('span','message-round-card-hint'),
+    node('span','message-round-gist',latest?(descriptions[active]||item.text):item.text.split('。')[0]+'。'));
+  card.append(summary);
+  if(summary.lastChild.textContent!==item.text)card.append(node('p','message-analysis-paragraph',item.text));
+  const sources=node('details','message-analysis-details');
+  sources.append(node('summary','','参考聊天原文'));
+  item.sources.forEach(i=>{
+    const m=chat.messages[i];
+    sources.append(node('p','source-quote',(m.self?'我':chat.name)+'：'+m.text));
   });
-  byId('analysis-text').textContent = result.text;
-  byId('analysis-source').replaceChildren(...result.sources.map(index => {
-    const item = conversation.messages[index];
-    return node('p', 'source-quote', (item.self ? '我' : conversation.name) + '：' + item.text);
-  }));
-  byId('suggestion-tabs').replaceChildren(...result.suggestions.map((_text, index) => {
-    const button = action('suggestion-tab', ['方案一', '方案二', '方案三'][index], () => {
-      state.plan = index;
-      renderAnalysis();
-      byId('suggestion-tabs').children[index].focus();
-    });
-    button.setAttribute('aria-pressed', String(state.plan === index));
-    return button;
-  }));
-  byId('suggestions').replaceChildren(...result.suggestions.flatMap((text, index) => {
-    if (state.plan !== index) return [];
-    const card = node('article', 'message-analysis-candidate');
-    const choose = action('message-analysis-copy', '试填草稿', () => {
-      currentState().draft = text;
-      renderDraft();
-      draft.focus();
-    });
-    choose.setAttribute('aria-label', '将建议 ' + (index + 1) + ' 试填到演示草稿');
-    card.append(node('p', 'message-analysis-candidate-text', text), choose);
-    return [card];
-  }));
-  analysisTargets[state.analysis].append(analysisPanel);
-}
-function selectAnalysis(index) {
-  const state = currentState();
-  state.expanded = state.analysis === index ? !state.expanded : true;
-  state.analysis = index;
-  sourceDetails.open = false;
-  renderAnalysis();
-}
-function renderMessages() {
-  const conversation = current(), rows = [];
-  analysisButtons = []; analysisTargets = [];
-  conversation.messages.forEach((item, messageIndex) => {
-    if (item.time) rows.push(node('p', 'chat-time', item.time));
-    const row = node('div', item.self ? 'message self' : 'message');
-    const content = node('div', 'message-content');
-    const line = node('div', 'bubble-line');
-    line.append(node('p', 'bubble', item.text));
-    const analysisIndex = conversation.analyses.findIndex(result => result.message === messageIndex);
-    if (analysisIndex !== -1) {
-      const button = action('message-analysis-question', '✦', () => selectAnalysis(analysisIndex));
-      button.setAttribute('aria-label', '查看第 ' + (messageIndex + 1) + ' 条消息的分析与建议');
-      button.setAttribute('aria-controls', analysisPanel.id);
-      line.append(button);
-      analysisButtons[analysisIndex] = button;
-      analysisTargets[analysisIndex] = content;
+  card.append(sources);insight.append(card);root.append(insight);insight.hidden=!state.analysis;
+  const replies=node('div','message-round-replies');
+  replies.hidden=!state.suggestions;
+  let plan=latest?state.plan:0,collapsed=latest?state.collapsed:true;
+  function paint(){
+    replies.replaceChildren();replies.classList.toggle('is-collapsed',collapsed);
+    if(collapsed){
+      const open=action('message-analysis-action message-round-toggle','回复建议  ▸',()=>{
+        collapsed=false;if(latest)state.collapsed=false;paint();
+        replies.scrollIntoView({block:'nearest'});
+      });
+      replies.append(open);return;
     }
-    content.append(line);
-    row.append(avatar(item.self ? '我' : conversation.name[0]), content);
-    rows.push(row);
+    const head=node('div','message-round-head');
+    head.append(node('span','message-round-title','回复建议'),action('message-analysis-action message-round-collapse','收起',()=>{
+      collapsed=true;if(latest)state.collapsed=true;paint();
+    }));
+    const tabs=node('div','message-round-tabs');tabs.setAttribute('role','group');tabs.setAttribute('aria-label','回复方案');
+    const bubbles=node('div','message-round-bubbles message-analysis-candidate');
+    const setPlan=i=>{
+      plan=i;if(latest)state.plan=i;
+      Array.from(tabs.children).forEach((b,j)=>b.setAttribute('aria-pressed',String(j===i)));
+      bubbles.replaceChildren();
+      for(const part of item.suggestions[i].split('\n')){
+        const line=action('message-round-bubble',part,()=>useDraft(part));
+        line.title='放入草稿';bubbles.append(line);
+      }
+    };
+    const labels=(latest&&planLabels[active])||['直接回应','多聊一句','留点余地'];
+    item.suggestions.forEach((_,i)=>tabs.append(action('message-round-tab',labels[i],()=>setPlan(i))));
+    setPlan(plan);
+    const tools=node('div','message-round-actions');
+    tools.append(action('message-analysis-action','换个方案',()=>setPlan((plan+1)%item.suggestions.length)),
+      action('message-analysis-action message-round-draft','放入草稿',()=>useDraft(item.suggestions[plan])));
+    replies.append(head,tabs,bubbles,tools);
+  }
+  paint();root.append(replies);root.hidden=!state.analysis&&!state.suggestions;return root;
+}
+function renderMessages(){
+  const chat=current();messages.replaceChildren();
+  chat.messages.forEach((m,index)=>{
+    if(m.time){const time=node('div','msg-time-row');time.append(node('span','msg-time',m.time));messages.append(time)}
+    const row=node('div','msg-item '+(m.self?'outgoing':'incoming'));row.dataset.row=String(index);
+    const body=node('div','msg-content-wrap');
+    body.append(node('div','msg-bubble',m.text));
+    row.append(avatar(m.self?'周':chat.name[0],'msg-avatar-frame'),body);
+    const item=chat.analyses.find(a=>a.message===index);
+    if(item) {row.classList.add('has-message-round');row.append(roundBlock(item,item===chat.analyses.at(-1)))}
+    messages.append(row);
   });
-  messages.replaceChildren(...rows);
-  renderAnalysis();
+  for(const key of ['analysis','suggestions']){
+    const toggle=byId(key+'-toggle');
+    toggle.setAttribute('aria-checked',String(currentState()[key]));toggle.classList.toggle('active',currentState()[key]);
+  }
+  messages.scrollTop=messages.scrollHeight;
+}
+for(const key of ['analysis','suggestions']){
+  byId(key+'-toggle').addEventListener('click',()=>{
+    const s=currentState();s[key]=!s[key];
+    if(key==='suggestions'&&s[key])s.collapsed=false;
+    renderMessages();
+  });
 }
 
 function assistantTurn(question) {
@@ -290,58 +322,6 @@ function sendQuestion() {
   byId('assistant-hint').textContent = '已展示预先准备的演示回答';
 }
 
-const sessionButtons = conversations.map((conversation, index) => {
-  const button = action('session', '', () => selectConversation(index));
-  const labels = node('span', 'session-text'), top = node('span', 'session-top');
-  top.append(node('span', 'session-name', conversation.name), node('span', 'session-time', conversation.time));
-  labels.append(top, node('span', 'session-preview', conversation.messages.at(-1).text));
-  button.setAttribute('aria-label', conversation.name);
-  button.append(avatar(conversation.name[0]), labels);
-  return button;
-});
-function selectConversation(index) {
-  active = index;
-  sessionButtons.forEach((button, number) => button.setAttribute('aria-pressed', String(index === number)));
-  byId('chat-title').textContent = current().name;
-  byId('chat-topic').textContent = current().topic;
-  sourceDetails.open = false;
-  renderMessages();
-  renderDraft();
-  messages.parentElement.scrollTop = messages.parentElement.scrollHeight;
-}
-
-analysisToggle.addEventListener('click', () => {
-  const state = currentState();
-  state.enabled = !state.enabled;
-  state.expanded = state.enabled;
-  renderAnalysis();
-});
-const groups = document.querySelectorAll('[data-group]');
-let group = 'all';
-states[1].handled = true;
-const compact = window.matchMedia('(max-width: 780px)');
-compact.addEventListener('change', filterSessions);
-function filterSessions() {
-  const query = byId('session-search').value.trim();
-  sessionButtons.forEach((button, index) => {
-    const chat = conversations[index];
-    const matches = compact.matches || group === 'all' || (group === 'pending' ? !chat.messages.at(-1).self && !states[index].handled : index !== 2);
-    button.hidden = !matches || !chat.name.includes(query);
-  });
-  byId('session-empty').hidden = sessionButtons.some(button => !button.hidden);
-}
-groups.forEach(button => button.addEventListener('click', () => {
-  group = button.dataset.group;
-  groups.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
-  filterSessions();
-}));
-byId('session-search').addEventListener('input', filterSessions);
-byId('draft-clear').addEventListener('click', () => {
-  currentState().draft = '';
-  renderDraft();
-});
-assistantToggle.addEventListener('click', openAssistant);
-byId('assistant-close').addEventListener('click', () => assistant.close());
 assistant.addEventListener('close', () => {
   assistantToggle.setAttribute('aria-expanded', 'false');
   assistantToggle.focus();
@@ -358,5 +338,99 @@ assistantPrompt.addEventListener('keydown', event => {
     sendQuestion();
   }
 });
-sessionList.append(...sessionButtons);
+const sessions=conversations.map((chat,i)=>{
+  const b=action('session session-item','',()=>selectConversation(i));
+  const wrap=node('span','session-avatar-wrap');
+  wrap.append(avatar(chat.name[0],'session-avatar'));
+  if(states[i].unread)wrap.append(node('span','session-unread-dot',String(states[i].unread)));
+  const info=node('span','session-info'),top=node('span','session-top');
+  const name=node('span','session-name',chat.name);
+  if(i===0){name.append(node('span','pin-label','置顶'));b.classList.add('pinned')}
+  top.append(name,node('span','session-time',chat.time));
+  info.append(top,node('span','session-preview',chat.messages.at(-1).text));
+  b.append(wrap,info);return b;
+});
+sessionList.append(...sessions);
+const search=byId('session-search'),groupBtn=byId('btnSessionCategory'),choices=byId('categories');
+function selectConversation(i){
+  active=i;
+  sessions.forEach((b,j)=>{b.classList.toggle('active',j===i);b.setAttribute('aria-pressed',String(i===j))});
+  sessions[i].querySelector('.session-unread-dot')?.remove();
+  byId('chat-title').textContent=current().name;byId('open-friend').hidden=i!==0;
+  byId('emoji-menu').hidden=true;byId('emoji').setAttribute('aria-expanded','false');
+  renderMessages();renderDraft();
+}
+function filter(){
+  sessions.forEach((button,i)=>{
+    const match=group==='all'||(group==='pending'?states[i].pending:i<4);
+    button.hidden=!match||!conversations[i].name.includes(search.value.trim());
+  });
+  const first=sessions.findIndex(b=>!b.hidden);
+  byId('session-empty').hidden=first!==-1;
+  if(first!==-1&&sessions[active].hidden)selectConversation(first);
+}
+function menu(show){
+  choices.hidden=!show;groupBtn.setAttribute('aria-expanded',String(show));
+}
+groupBtn.addEventListener('click',()=>menu(choices.hidden));
+const categories=Array.from(choices.querySelectorAll('button'));
+categories.forEach(item=>item.addEventListener('click',()=>{
+  group=item.dataset.group;
+  categories.forEach(b=>b.setAttribute('aria-pressed',String(b===item)));
+  groupBtn.querySelector('span').textContent=item.textContent;
+  menu(false);filter();groupBtn.focus();
+}));
+search.addEventListener('input',filter);
+document.querySelectorAll('[data-open]').forEach(b=>b.addEventListener('click',()=>{
+  parent.postMessage({type:'zhiji-demo-open',page:b.dataset.open},'*');
+}));
+byId('go-chat').addEventListener('click',()=>{search.value='';categories[0].click();selectConversation(0);search.focus()});
+for(const id of ['assistant-toggle','go-advisor'])byId(id).addEventListener('click',openAssistant);
+const chooser=byId('finder'),query=byId('find-text');
+let listing=false;
+function find(){
+  const data=listing?conversations:current().messages;
+  const out=byId('results');out.replaceChildren();
+  data.forEach((entry,i)=>{
+    const text=listing?entry.name:entry.text;
+    if(!text.includes(query.value.trim()))return;
+    const button=action('result','',()=>{
+      chooser.close();
+      if(listing){search.value='';categories[0].click();selectConversation(i);return}
+      const row=messages.querySelector('[data-row="'+i+'"]');
+      row.scrollIntoView({block:'center'});
+      row.classList.add('mark');setTimeout(()=>row.classList.remove('mark'),1400);
+    });
+    button.append(node('span','',listing?entry.name:(entry.self?'周':current().name)),
+      node('p','',listing?entry.messages.at(-1).text:text));
+    out.append(button);
+  });
+  if(!out.children.length)out.append(node('p','not-found','没有匹配的结果'));
+}
+function list(select){listing=select;byId('finder-title').textContent=select?'选择会话':'聊天记录';query.value='';find();chooser.showModal()}
+byId('picker').addEventListener('click',()=>list(true));
+byId('history').addEventListener('click',()=>list(false));
+byId('close-finder').addEventListener('click',()=>chooser.close());
+query.addEventListener('input',find);
+draft.addEventListener('input',()=>{currentState().draft=draft.value;byId('draft-clear').hidden=!draft.value});
+draft.addEventListener('keydown',async e=>{
+  if(e.key!=='Enter'||e.shiftKey||e.isComposing)return;
+  e.preventDefault();if(!draft.value)return;
+  draft.select();
+  try {await navigator.clipboard.writeText(draft.value);feedback('已复制')}
+  catch { feedback('已选中，请手动复制') }
+});
+byId('draft-clear').addEventListener('click',()=>useDraft(''));
+const emoji=byId('emoji'),tray=byId('emoji-menu');
+function showEmoji(visible){tray.hidden=!visible;emoji.setAttribute('aria-expanded',String(visible))}
+emoji.addEventListener('click',()=>showEmoji(tray.hidden));
+for(const icon of ['😊','😄','🤝','👍','☕','🌿','🎉','✨']){
+  tray.append(action('emoji',icon,()=>{draft.setRangeText(icon,draft.selectionStart,draft.selectionEnd,'end');draft.dispatchEvent(new Event('input'));showEmoji(false);draft.focus()}));
+}
+document.addEventListener('click',e=>{
+  if(!e.target.closest('.categories'))menu(false);
+  if(!e.target.closest('#emoji,#emoji-menu'))showEmoji(false);
+});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){menu(false);showEmoji(false)}});
+window.addEventListener('resize',()=>{messages.scrollTop=messages.scrollHeight});
 selectConversation(0);

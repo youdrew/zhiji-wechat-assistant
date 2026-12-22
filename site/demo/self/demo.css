@@ -53,3 +53,7 @@ button.kpc-p-seg:disabled {
     height: 240px;
   }
 }
+
+html, body { color-scheme: dark; }
+
+html[data-theme="light"],html[data-theme="light"] body { color-scheme: light; }
